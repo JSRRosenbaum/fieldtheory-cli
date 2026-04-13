@@ -32,7 +32,71 @@ interface PreservedHnStoryFields {
   primaryDomain: string | null;
 }
 
-function ensureSchema(db: Database): void {
+const STORY_COLUMNS = [
+  ['hn_url', "TEXT NOT NULL DEFAULT ''"],
+  ['url', 'TEXT'],
+  ['title', "TEXT NOT NULL DEFAULT ''"],
+  ['author', 'TEXT'],
+  ['score', 'INTEGER NOT NULL DEFAULT 0'],
+  ['comments', 'INTEGER NOT NULL DEFAULT 0'],
+  ['time', 'TEXT'],
+  ['source', "TEXT NOT NULL DEFAULT ''"],
+  ['host', 'TEXT'],
+  ['fetched_text', 'TEXT'],
+  ['fetched_status', 'TEXT'],
+  ['categories', 'TEXT'],
+  ['primary_category', 'TEXT'],
+  ['domains', 'TEXT'],
+  ['primary_domain', 'TEXT'],
+  ['last_synced_at', "TEXT NOT NULL DEFAULT ''"],
+] as const;
+
+function tableExists(db: Database, table: string): boolean {
+  const rows = db.exec(`SELECT name FROM sqlite_master WHERE type='table' AND name='${table}'`);
+  return rows.length > 0 && rows[0].values.length > 0;
+}
+
+function columnExists(db: Database, table: string, column: string): boolean {
+  try {
+    const rows = db.exec(`PRAGMA table_info(${table})`);
+    const cols = rows[0]?.values ?? [];
+    return cols.some((col) => col[1] === column);
+  } catch {
+    return false;
+  }
+}
+
+function ensureColumn(db: Database, table: string, column: string, definition: string): boolean {
+  if (columnExists(db, table, column)) return false;
+  db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  return true;
+}
+
+function ftsHasColumn(db: Database, column: string): boolean {
+  try {
+    db.exec(`SELECT ${column} FROM stories_fts LIMIT 0`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rebuildStoriesFts(db: Database): void {
+  db.run(`
+    CREATE VIRTUAL TABLE stories_fts USING fts5(
+      title, host, fetched_text,
+      content='stories', content_rowid='rowid',
+      tokenize='porter unicode61'
+    );
+  `);
+  db.run("INSERT INTO stories_fts(stories_fts) VALUES('rebuild')");
+}
+
+function ensureSchema(db: Database): boolean {
+  const hadStoriesTable = tableExists(db, 'stories');
+  const hadStoriesFts = tableExists(db, 'stories_fts');
+  let changed = !hadStoriesTable;
+
   db.run(`
     CREATE TABLE IF NOT EXISTS stories (
       id               TEXT PRIMARY KEY,
@@ -53,17 +117,25 @@ function ensureSchema(db: Database): void {
       primary_domain   TEXT,
       last_synced_at   TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_stories_time ON stories(time);
-    CREATE INDEX IF NOT EXISTS idx_stories_host ON stories(host);
-    CREATE INDEX IF NOT EXISTS idx_stories_score ON stories(score);
-    CREATE INDEX IF NOT EXISTS idx_stories_category ON stories(primary_category);
-    CREATE INDEX IF NOT EXISTS idx_stories_domain ON stories(primary_domain);
-    CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
-      title, host, fetched_text,
-      content='stories', content_rowid='rowid',
-      tokenize='porter unicode61'
-    );
   `);
+
+  for (const [column, definition] of STORY_COLUMNS) {
+    changed = ensureColumn(db, 'stories', column, definition) || changed;
+  }
+
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_time ON stories(time)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_host ON stories(host)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_score ON stories(score)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_category ON stories(primary_category)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_domain ON stories(primary_domain)');
+
+  if (!hadStoriesFts || !ftsHasColumn(db, 'fetched_text')) {
+    db.run('DROP TABLE IF EXISTS stories_fts');
+    rebuildStoriesFts(db);
+    changed = true;
+  }
+
+  return changed;
 }
 
 function readPreservedStoryFields(db: Database): Map<string, PreservedHnStoryFields> {
@@ -89,8 +161,11 @@ function readPreservedStoryFields(db: Database): Map<string, PreservedHnStoryFie
 }
 
 export async function openHnStoriesDb(): Promise<Database> {
-  const db = await openDb(storiesIndexPath());
-  ensureSchema(db);
+  const dbPath = storiesIndexPath();
+  const hadDbFile = fs.existsSync(dbPath);
+  const db = await openDb(dbPath);
+  const changed = ensureSchema(db);
+  if (hadDbFile && changed) saveDb(db, dbPath);
   return db;
 }
 
@@ -219,7 +294,7 @@ function sanitizeFtsQuery(query: string): string {
   if (!normalized) return '';
 
   const hasFts5Operator =
-    /[*{}:^"()\\+]/.test(normalized) ||
+    /[*{}:^"()\\+:]/.test(normalized) ||
     /(^|\s)-\S/.test(normalized) ||
     /(^|\s)(AND|OR|NOT|NEAR)(\s|$)/i.test(normalized);
 

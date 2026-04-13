@@ -95,6 +95,55 @@ async function withHnDataDir(fn: () => Promise<void>, stories = BASE_STORIES): P
   }
 }
 
+async function seedLegacyStoriesDb(): Promise<void> {
+  const dbPath = storiesIndexPath();
+  const db = await openDb(dbPath);
+
+  try {
+    db.run(`
+      CREATE TABLE stories (
+        id       TEXT PRIMARY KEY,
+        hn_url   TEXT NOT NULL,
+        url      TEXT,
+        title    TEXT NOT NULL,
+        author   TEXT,
+        score    INTEGER NOT NULL DEFAULT 0,
+        comments INTEGER NOT NULL DEFAULT 0,
+        time     TEXT,
+        source   TEXT NOT NULL,
+        host     TEXT
+      )
+    `);
+    db.run(
+      `INSERT INTO stories (id, hn_url, url, title, author, score, comments, time, source, host)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      [
+        'legacy',
+        'https://news.ycombinator.com/item?id=999',
+        'https://legacy.example.com/story',
+        'Legacy Searchable Story',
+        'dave',
+        7,
+        1,
+        '2026-04-10T00:00:00.000Z',
+        'favorites',
+        'legacy.example.com',
+      ]
+    );
+    db.run(`
+      CREATE VIRTUAL TABLE stories_fts USING fts5(
+        title, host,
+        content='stories', content_rowid='rowid',
+        tokenize='porter unicode61'
+      )
+    `);
+    db.run("INSERT INTO stories_fts(stories_fts) VALUES('rebuild')");
+    saveDb(db, dbPath);
+  } finally {
+    db.close();
+  }
+}
+
 test('buildHnIndex indexes seeded HN cache, search uses fetched text snippets, and stats work', async () => {
   await withHnDataDir(async () => {
     const result = await buildHnIndex();
@@ -170,6 +219,37 @@ test('buildHnIndex preserves prior enrichment and classification fields on rebui
   });
 });
 
+test('open/search/rebuild migrate legacy stories.db files with missing newer columns', async () => {
+  await withHnDataDir(async () => {
+    await seedLegacyStoriesDb();
+
+    const listedStories = await listHnStories({ limit: 10 });
+    assert.equal(listedStories.length, 1);
+    assert.equal(listedStories[0].id, 'legacy');
+    assert.equal(listedStories[0].primary_category, null);
+    assert.equal(listedStories[0].primary_domain, null);
+
+    const legacyResults = await searchHnStories('legacy', 10);
+    assert.equal(legacyResults.length, 1);
+    assert.equal(legacyResults[0].id, 'legacy');
+    assert.match(legacyResults[0].snip, /\[Legacy\] Searchable Story/i);
+
+    const rebuilt = await buildHnIndex();
+    assert.equal(rebuilt.recordCount, 3);
+
+    const migratedDb = await openDb(storiesIndexPath());
+    try {
+      const columns = migratedDb.exec('PRAGMA table_info(stories)');
+      const columnNames = new Set((columns[0]?.values ?? []).map((row) => row[1]));
+      assert.ok(columnNames.has('fetched_text'));
+      assert.ok(columnNames.has('primary_domain'));
+      assert.ok(columnNames.has('last_synced_at'));
+    } finally {
+      migratedDb.close();
+    }
+  });
+});
+
 test('listHnStories filters by host, category, and domain while keeping score order', async () => {
   await withHnDataDir(async () => {
     await buildHnIndex();
@@ -224,6 +304,14 @@ test('searchHnStories sanitizes malformed or tricky FTS input instead of throwin
     assert.equal(malformedResults.length, 1);
     assert.equal(malformedResults[0].id, '2');
     assert.match(malformedResults[0].snip, /\[foo\]/i);
+
+    const colonResults = await searchHnStories('foo:bar', 10);
+    assert.equal(colonResults.length, 1);
+    assert.equal(colonResults[0].id, '2');
+    assert.match(colonResults[0].snip, /\[foo\].*\[bar\]/i);
+
+    const danglingColumnFilterResults = await searchHnStories('title:', 10);
+    assert.deepEqual(danglingColumnFilterResults, []);
 
     const emptyResults = await searchHnStories('   ', 10);
     assert.deepEqual(emptyResults, []);
