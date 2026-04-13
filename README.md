@@ -148,6 +148,54 @@ HN commands:
 | `ft hn md` | Export HN stories as markdown |
 | `ft hn path` | Print the HN data directory |
 
+### GitHub Stars
+
+Use the `stars` namespace to sync and query your GitHub stars locally:
+
+```bash
+# Sync your starred repos (requires GitHub CLI)
+ft stars sync
+
+# Enrich with README text and language breakdowns
+ft stars fetch-readmes
+
+# Search and explore
+ft stars search "terminal ui"
+ft stars list
+ft stars show owner/repo
+ft stars stats
+ft stars classify
+ft stars categories
+ft stars domains
+ft stars md
+ft stars path
+ft stars status
+```
+
+Stars requirements and behavior:
+
+- `gh` must be installed and authenticated (`gh auth status`).
+- `ft stars sync` uses `gh api user/starred --paginate` to mirror your current GitHub stars into a local JSONL cache and SQLite index.
+- `ft stars fetch-readmes` uses `gh api` to fetch each repo README plus the GitHub languages breakdown.
+- `ft stars classify` uses the same local LLM CLI flow as bookmarks/HN classification (`claude` or `codex`).
+
+Stars commands:
+
+| Command | Description |
+|---------|-------------|
+| `ft stars sync` | Sync your GitHub stars into the local Stars database |
+| `ft stars fetch-readmes` | Fetch README text and language breakdowns for synced stars |
+| `ft stars classify` | Classify starred repos by category and domain |
+| `ft stars search <query>` | Full-text search starred repos |
+| `ft stars list` | List starred repos with filters |
+| `ft stars show <repo>` | Show one starred repo in detail |
+| `ft stars stats` | Show aggregate repo, language, topic, and classification stats |
+| `ft stars categories` | Show Stars category distribution |
+| `ft stars domains` | Show Stars domain distribution |
+| `ft stars md` | Export starred repos as markdown notes |
+| `ft stars path` | Print the Stars data directory |
+| `ft stars status` | Show Stars sync status, files, and `gh` auth state |
+
 ## Agent integration
 
 Install the `/fieldtheory` skill so your agent automatically searches your bookmarks when relevant:
@@ -191,6 +239,11 @@ All data is stored locally at `~/.ft-bookmarks/`:
     stories.jsonl         # raw HN story cache
     stories.db            # SQLite index for HN stories
     md/                   # markdown export for ft hn md
+  stars/                  # GitHub Stars data (ft stars ...)
+    stars.jsonl           # raw GitHub stars cache
+    stars.db              # SQLite index for starred repos
+    stars-meta.json       # last sync metadata
+    md/                   # markdown export for ft stars md
 ```
 
 Override the location with `FT_DATA_DIR`:
@@ -205,6 +258,14 @@ HN data defaults to `FT_DATA_DIR/hn`. Override just the HN location with `FT_HN_
 export FT_HN_DATA_DIR=/path/to/hn-data
 # legacy name still supported
 export FHN_DATA_DIR=/path/to/hn-data
+```
+
+Stars data defaults to `FT_DATA_DIR/stars`. Override just the Stars location with `FT_STARS_DATA_DIR`, or with the legacy `FSTAR_DATA_DIR` override:
+
+```bash
+export FT_STARS_DATA_DIR=/path/to/stars-data
+# legacy name still supported
+export FSTAR_DATA_DIR=/path/to/stars-data
 ```
 
 To remove all data: `rm -rf ~/.ft-bookmarks`
