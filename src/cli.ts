@@ -34,6 +34,16 @@ import { listBrowserIds } from './browsers.js';
 import { dataDir, ensureDataDir, isFirstRun, twitterBookmarksIndexPath, twitterBackfillStatePath, mdDir } from './paths.js';
 import { PromptCancelledError, promptText } from './prompt.js';
 import { skillWithFrontmatter, installSkill, uninstallSkill } from './skill.js';
+import { syncHn } from './hn-sync.js';
+import {
+  getHnStats,
+  searchHnStories,
+  listHnStories,
+  getHnCategoryCounts,
+  getHnDomainCounts,
+} from './hn-db.js';
+import { exportHnMd } from './hn-md-export.js';
+import { hnDataDir } from './hn-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -419,6 +429,23 @@ function safe(fn: (...args: any[]) => Promise<void>): (...args: any[]) => Promis
       process.exitCode = 1;
     }
   };
+}
+
+function printHnDistribution(counts: Record<string, number>): void {
+  const entries = Object.entries(counts);
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+  if (total === 0) {
+    console.log('  (no data)');
+    return;
+  }
+
+  const max = Math.max(...entries.map(([, count]) => count));
+  const width = Math.max(...entries.map(([label]) => label.length));
+  for (const [label, count] of entries) {
+    const pct = ((count / total) * 100).toFixed(1).padStart(4);
+    const bar = '█'.repeat(Math.max(1, Math.round((count / max) * 25)));
+    console.log(`  ${label.padEnd(width)}  ${String(count).padStart(4)}  ${pct}%  ${bar}`);
+  }
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -1445,6 +1472,135 @@ export function buildCli() {
         console.log(`  Removed from ${r.agent}: ${r.path}`);
       }
     }));
+
+  // ── hn ───────────────────────────────────────────────────────────────────
+
+  const hn = program
+    .command('hn')
+    .description('Hacker News commands');
+
+  hn
+    .command('sync')
+    .description('Scrape favorites and upvoted stories from Hacker News')
+    .requiredOption('-u, --username <id>', 'Your HN username')
+    .option('--cookie <value>', 'HN session cookie (auto-extracted from Firefox if omitted)')
+    .option('--firefox-profile-dir <path>', 'Firefox profile directory to read HN cookie from')
+    .option('--no-upvoted', 'Skip upvoted stories')
+    .option('--no-favorites', 'Skip favorites')
+    .action(safe(async (options) => {
+      const result = await syncHn({
+        username: options.username,
+        cookie: options.cookie,
+        firefoxProfileDir: options.firefoxProfileDir,
+        skipUpvoted: options.upvoted === false,
+        skipFavorites: options.favorites === false,
+        onProgress: (msg) => process.stderr.write(`  ${msg}\n`),
+      });
+
+      console.log('');
+      console.log(`  Favorites:  ${result.favoritesCount}`);
+      console.log(`  Upvoted:    ${result.upvotedCount}`);
+      console.log(`  Total:      ${result.totalStories} unique stories`);
+      console.log(`  Enriched:   ${result.enriched} (${result.failed} failed)`);
+      console.log(`  Took:       ${(result.elapsedMs / 1000).toFixed(1)}s`);
+    }));
+
+  hn
+    .command('stats')
+    .description('Show Hacker News story stats')
+    .action(safe(async () => {
+      const stats = await getHnStats();
+      console.log(`\n  Total: ${stats.total}  Classified: ${stats.classified}  Avg score: ${stats.avgScore}`);
+      console.log(`  Range: ${stats.oldest?.slice(0, 10) ?? '?'} → ${stats.newest?.slice(0, 10) ?? '?'}`);
+      console.log('\n  Top hosts:');
+      for (const host of stats.topHosts) console.log(`    ${host.host.padEnd(35)} ${host.count}`);
+      console.log('\n  Top submitters you upvoted:');
+      for (const author of stats.topAuthors) console.log(`    ${author.author.padEnd(25)} ${author.count}`);
+    }));
+
+  hn
+    .command('search <query...>')
+    .description('Full-text search Hacker News stories')
+    .option('--limit <n>', 'Max results', (v: string) => Number(v), 25)
+    .action(safe(async (parts: string[], options) => {
+      const results = await searchHnStories(parts.join(' '), options.limit);
+      console.log(`\n  ${results.length} results\n`);
+      for (const result of results) {
+        console.log(`  ▲${result.score} ${result.title}`);
+        console.log(`    ${result.url || result.hn_url}  [${result.host}] ${result.author ?? ''}`);
+        if (result.primary_category || result.primary_domain) {
+          console.log(`    ${result.primary_category ?? '—'} · ${result.primary_domain ?? '—'}`);
+        }
+        if (result.snip) console.log(`    ${result.snip}`);
+        console.log('');
+      }
+    }));
+
+  hn
+    .command('list')
+    .description('List Hacker News stories')
+    .option('--host <h>', 'Filter by host')
+    .option('--category <c>', 'Filter by primary category')
+    .option('--domain <d>', 'Filter by primary domain')
+    .option('--limit <n>', 'Max results', (v: string) => Number(v), 50)
+    .action(safe(async (options) => {
+      const items = await listHnStories(options);
+      console.log(`\n  ${items.length} stories\n`);
+      for (const item of items) {
+        console.log(`  ▲${item.score} ${item.title}  [${item.host}]`);
+        console.log(`    ${item.url || item.hn_url}`);
+        if (item.primary_category || item.primary_domain) {
+          console.log(`    ${item.primary_category ?? '—'} · ${item.primary_domain ?? '—'}`);
+        }
+        console.log('');
+      }
+    }));
+
+  hn
+    .command('classify')
+    .description('Classify Hacker News stories by category and domain')
+    .option('--limit <n>', 'Only classify N stories', (v: string) => Number(v))
+    .option('--all', 'Re-classify everything', false)
+    .action(safe(async () => {
+      throw new Error('HN classify is not available in this integrated branch yet.');
+    }));
+
+  hn
+    .command('categories')
+    .description('Show Hacker News category distribution')
+    .action(safe(async () => {
+      printHnDistribution(await getHnCategoryCounts());
+    }));
+
+  hn
+    .command('domains')
+    .description('Show Hacker News domain distribution')
+    .action(safe(async () => {
+      printHnDistribution(await getHnDomainCounts());
+    }));
+
+  hn
+    .command('md')
+    .description('Export Hacker News stories as markdown notes')
+    .option('-o, --output <dir>', 'Output directory')
+    .option('--overwrite', 'Overwrite existing notes', false)
+    .option('--only-classified', 'Only export classified stories', false)
+    .action(safe(async (options) => {
+      const result = await exportHnMd({
+        outputDir: options.output,
+        overwrite: options.overwrite,
+        onlyClassified: options.onlyClassified,
+      });
+      console.log(`\n  Exported ${result.exported} notes (${result.skipped} skipped)`);
+      console.log(`  Output:  ${result.outputDir}`);
+    }));
+
+  hn
+    .command('path')
+    .description('Print the Hacker News data directory path')
+    .action(() => {
+      console.log(hnDataDir());
+    });
 
   // ── hidden backward-compat aliases ────────────────────────────────────
 
