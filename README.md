@@ -98,6 +98,46 @@ On first run, `ft sync` extracts your X session from Chrome and downloads your b
 | `ft status` | Show sync status and data location |
 | `ft path` | Print data directory path |
 
+### Hacker News (HN)
+
+Use the `hn` namespace to sync and query your Hacker News activity locally:
+
+```bash
+# Sync public favorites, plus upvoted stories when auth is available
+ft hn sync --username <user>
+
+# Search and explore your synced HN data
+ft hn search "sqlite wasm"
+ft hn list
+ft hn stats
+ft hn classify
+ft hn categories
+ft hn domains
+ft hn md
+ft hn path
+```
+
+Auth behavior:
+
+- `ft hn sync --username <user>` always syncs favorites. HN favorites are public, so no cookie is required for that part.
+- Upvoted stories require authentication. The CLI looks for the HN `user` cookie in Firefox first.
+- If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
+- If no cookie is available, sync still succeeds but skips upvoted stories.
+
+HN commands:
+
+| Command | Description |
+|---------|-------------|
+| `ft hn sync --username <user>` | Sync HN favorites and, when authenticated, upvoted stories |
+| `ft hn search <query>` | Full-text search synced HN stories |
+| `ft hn list` | List synced HN stories |
+| `ft hn stats` | Show HN story, author, host, and scoring stats |
+| `ft hn classify` | Classify synced HN stories |
+| `ft hn categories` | Show HN category distribution |
+| `ft hn domains` | Show HN domain distribution |
+| `ft hn md` | Export HN stories as markdown |
+| `ft hn path` | Print the HN data directory |
+
 ## Agent integration
 
 Install the `/fieldtheory` skill so your agent automatically searches your bookmarks when relevant:
@@ -137,12 +177,24 @@ All data is stored locally at `~/.ft-bookmarks/`:
   bookmarks-meta.json     # sync metadata
   oauth-token.json        # OAuth token (if using API mode, chmod 600)
   md/                     # markdown knowledge base (ft wiki / ft md)
+  hn/                     # Hacker News data (ft hn ...)
+    stories.jsonl         # raw HN story cache
+    stories.db            # SQLite index for HN stories
+    md/                   # markdown export for ft hn md
 ```
 
 Override the location with `FT_DATA_DIR`:
 
 ```bash
 export FT_DATA_DIR=/path/to/custom/dir
+```
+
+HN data defaults to `FT_DATA_DIR/hn`. Override just the HN location with `FT_HN_DATA_DIR`, or with the legacy `FHN_DATA_DIR` override:
+
+```bash
+export FT_HN_DATA_DIR=/path/to/hn-data
+# legacy name still supported
+export FHN_DATA_DIR=/path/to/hn-data
 ```
 
 To remove all data: `rm -rf ~/.ft-bookmarks`
