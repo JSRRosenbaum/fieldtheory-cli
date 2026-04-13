@@ -43,7 +43,8 @@ import {
   getHnDomainCounts,
 } from './hn-db.js';
 import { exportHnMd } from './hn-md-export.js';
-import { hnDataDir } from './hn-paths.js';
+import { hnDataDir, storiesIndexPath } from './hn-paths.js';
+import { classifyHnCategoriesWithLlm, classifyHnDomainsWithLlm } from './hn-classify-llm.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -446,6 +447,20 @@ function printHnDistribution(counts: Record<string, number>): void {
     const bar = '█'.repeat(Math.max(1, Math.round((count / max) * 25)));
     console.log(`  ${label.padEnd(width)}  ${String(count).padStart(4)}  ${pct}%  ${bar}`);
   }
+}
+
+function requireHnData(): boolean {
+  if (!fs.existsSync(storiesIndexPath())) {
+    console.log(`
+  No Hacker News stories synced yet.
+
+  Run:
+    ft hn sync --username <your-hn-username>
+`);
+    return false;
+  }
+
+  return true;
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -1509,6 +1524,7 @@ export function buildCli() {
     .command('stats')
     .description('Show Hacker News story stats')
     .action(safe(async () => {
+      if (!requireHnData()) return;
       const stats = await getHnStats();
       console.log(`\n  Total: ${stats.total}  Classified: ${stats.classified}  Avg score: ${stats.avgScore}`);
       console.log(`  Range: ${stats.oldest?.slice(0, 10) ?? '?'} → ${stats.newest?.slice(0, 10) ?? '?'}`);
@@ -1523,6 +1539,7 @@ export function buildCli() {
     .description('Full-text search Hacker News stories')
     .option('--limit <n>', 'Max results', (v: string) => Number(v), 25)
     .action(safe(async (parts: string[], options) => {
+      if (!requireHnData()) return;
       const results = await searchHnStories(parts.join(' '), options.limit);
       console.log(`\n  ${results.length} results\n`);
       for (const result of results) {
@@ -1544,6 +1561,7 @@ export function buildCli() {
     .option('--domain <d>', 'Filter by primary domain')
     .option('--limit <n>', 'Max results', (v: string) => Number(v), 50)
     .action(safe(async (options) => {
+      if (!requireHnData()) return;
       const items = await listHnStories(options);
       console.log(`\n  ${items.length} stories\n`);
       for (const item of items) {
@@ -1558,17 +1576,49 @@ export function buildCli() {
 
   hn
     .command('classify')
-    .description('Classify Hacker News stories by category and domain')
+    .description('Classify Hacker News stories by category and domain using LLM (requires claude or codex CLI)')
     .option('--limit <n>', 'Only classify N stories', (v: string) => Number(v))
     .option('--all', 'Re-classify everything', false)
-    .action(safe(async () => {
-      throw new Error('HN classify is not available in this integrated branch yet.');
+    .action(safe(async (options) => {
+      if (!requireHnData()) return;
+      const engine = await resolveEngine();
+      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
+
+      const catStart = Date.now();
+      process.stderr.write('Classifying HN categories with LLM (batches of 30)...\n');
+      const catResult = await classifyHnCategoriesWithLlm({
+        engine,
+        all: options.all ?? false,
+        limit,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - catStart) / 1000);
+          process.stderr.write(`  Categories: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
+        },
+      });
+      console.log(`\nEngine: ${catResult.engine}`);
+      console.log(`Categories: ${catResult.classified}/${catResult.total} classified${catResult.failed ? ` (${catResult.failed} failed)` : ''}`);
+
+      const domStart = Date.now();
+      process.stderr.write('\nClassifying HN domains with LLM (batches of 30)...\n');
+      const domResult = await classifyHnDomainsWithLlm({
+        engine,
+        all: options.all ?? false,
+        limit,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - domStart) / 1000);
+          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
+        },
+      });
+      console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
     }));
 
   hn
     .command('categories')
     .description('Show Hacker News category distribution')
     .action(safe(async () => {
+      if (!requireHnData()) return;
       printHnDistribution(await getHnCategoryCounts());
     }));
 
@@ -1576,6 +1626,7 @@ export function buildCli() {
     .command('domains')
     .description('Show Hacker News domain distribution')
     .action(safe(async () => {
+      if (!requireHnData()) return;
       printHnDistribution(await getHnDomainCounts());
     }));
 
