@@ -52,7 +52,10 @@ test('extractHnFirefoxUserCookie reads the HN user cookie', async () => {
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(extractHnFirefoxUserCookie(profileDir), 'cookie123');
+    assert.equal(
+      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
+      'cookie123',
+    );
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
@@ -65,7 +68,10 @@ test('extractHnFirefoxUserCookie falls back to host without leading dot', async 
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(extractHnFirefoxUserCookie(profileDir), 'cookie456');
+    assert.equal(
+      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
+      'cookie456',
+    );
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
@@ -78,40 +84,62 @@ test('extractHnFirefoxUserCookie returns null when the cookie is absent', async 
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(extractHnFirefoxUserCookie(profileDir), null);
+    assert.equal(
+      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
+      null,
+    );
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });
 
 test('extractHnFirefoxUserCookie auto-detects the Firefox profile dir when not provided', async () => {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-hn-firefox-home-'));
-  const firefoxRoot = path.join(homeDir, '.mozilla', 'firefox');
-  const profileName = 'test.default-release';
-  const profileDir = path.join(firefoxRoot, profileName);
-
-  fs.mkdirSync(profileDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(firefoxRoot, 'profiles.ini'),
-    `[Profile0]\nName=default-release\nIsRelative=1\nPath=${profileName}\n`,
-    'utf8',
-  );
-  await createFirefoxCookieDb([
+  const profileDir = await createFirefoxCookieDb([
     { host: '.news.ycombinator.com', name: 'user', value: 'cookie789' },
-  ], profileDir);
-
-  const previousHome = process.env.HOME;
-  process.env.HOME = homeDir;
+  ]);
+  let detectCalls = 0;
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(extractHnFirefoxUserCookie(), 'cookie789');
+    assert.equal(
+      extractHnFirefoxUserCookie(undefined, {
+        detectProfileDir: () => {
+          detectCalls += 1;
+          return profileDir;
+        },
+        ensureBackendAvailable: () => {},
+      }),
+      'cookie789',
+    );
+    assert.equal(detectCalls, 1);
   } finally {
-    if (previousHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = previousHome;
-    }
-    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('extractHnFirefoxUserCookie surfaces supported runtime guidance when no Firefox backend is available', async () => {
+  const profileDir = await createFirefoxCookieDb([
+    { host: '.news.ycombinator.com', name: 'user', value: 'cookie999' },
+  ]);
+
+  try {
+    const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
+    assert.throws(
+      () =>
+        extractHnFirefoxUserCookie(profileDir, {
+          ensureBackendAvailable: () => {
+            throw new Error(
+              'Firefox on Windows requires Node.js 22.5+ or sqlite3 on PATH.\n' +
+                'Fix:\n' +
+                '  1. Upgrade to Node.js 22.5+ (recommended), or\n' +
+                '  2. Install sqlite3 and make sure it is on PATH, or\n' +
+                '  3. Pass cookies manually:  ft sync --cookies <ct0> <auth_token>',
+            );
+          },
+        }),
+      /Firefox on Windows requires Node\.js 22\.5\+ or sqlite3 on PATH/,
+    );
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });

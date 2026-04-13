@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { detectFirefoxProfileDir } from './firefox-cookies.js';
+import { detectFirefoxProfileDir, ensureFirefoxCookieBackendAvailable } from './firefox-cookies.js';
 
 const require = createRequire(import.meta.url);
 const HN_FIREFOX_COOKIE_SQL = `
@@ -31,6 +31,11 @@ interface NodeSqliteModule {
 }
 
 let nodeSqliteModule: NodeSqliteModule | null | undefined;
+
+interface ExtractHnFirefoxUserCookieOptions {
+  detectProfileDir?: () => string | null;
+  ensureBackendAvailable?: () => void;
+}
 
 function loadNodeSqlite(): NodeSqliteModule | null {
   if (nodeSqliteModule !== undefined) return nodeSqliteModule;
@@ -112,12 +117,19 @@ function buildReadError(dbPath: string, error: unknown): Error {
   );
 }
 
-export function extractHnFirefoxUserCookie(profileDir?: string): string | null {
-  const dir = profileDir ?? detectHnFirefoxProfileDir();
+export function extractHnFirefoxUserCookie(
+  profileDir?: string,
+  options: ExtractHnFirefoxUserCookieOptions = {},
+): string | null {
+  const detectProfileDir = options.detectProfileDir ?? detectHnFirefoxProfileDir;
+  const ensureBackendAvailable = options.ensureBackendAvailable ?? ensureFirefoxCookieBackendAvailable;
+  const dir = profileDir ?? detectProfileDir();
   if (!dir) return null;
 
   const dbPath = join(dir, 'cookies.sqlite');
   if (!existsSync(dbPath)) return null;
+
+  ensureBackendAvailable();
 
   const { snapshotPath, cleanup } = createFirefoxSnapshot(dbPath);
   try {
