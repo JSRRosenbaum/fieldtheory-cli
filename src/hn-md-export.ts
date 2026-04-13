@@ -49,15 +49,31 @@ async function openStoriesDb(): Promise<Database> {
   return db;
 }
 
-function formatTags(category: string | null | undefined, domain: string | null | undefined): string {
-  const tags: string[] = ['hn'];
-  if (domain) tags.push(domain);
-  if (category) tags.push(category);
-  return `[${tags.join(', ')}]`;
+function normalizeMetadataValue(
+  value: string | null | undefined,
+  opts: { excludeUnclassified?: boolean } = {}
+): string | null {
+  if (typeof value !== 'string') return null;
+
+  const normalized = value.trim();
+  if (!normalized) return null;
+  if (opts.excludeUnclassified && normalized.toLowerCase() === 'unclassified') return null;
+  return normalized;
+}
+
+function buildTags(category: string | null, domain: string | null): string[] {
+  const tags = new Set<string>(['hn']);
+  if (domain) tags.add(domain);
+  if (category) tags.add(category);
+  return [...tags];
 }
 
 function yamlString(value: string | null | undefined): string {
-  return `"${(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return JSON.stringify(value ?? '');
+}
+
+function yamlScalar(value: string | null | undefined): string {
+  return value == null ? 'null' : yamlString(value);
 }
 
 function safeTitle(title: string | null | undefined): string {
@@ -65,7 +81,11 @@ function safeTitle(title: string | null | undefined): string {
 }
 
 function buildHnMd(row: any): string {
-  const tags = formatTags(row.primary_category, row.primary_domain);
+  const primaryCategory = normalizeMetadataValue(row.primary_category, { excludeUnclassified: true });
+  const primaryDomain = normalizeMetadataValue(row.primary_domain);
+  const host = normalizeMetadataValue(row.host) ?? 'news.ycombinator.com';
+  const author = normalizeMetadataValue(row.author);
+  const tags = buildTags(primaryCategory, primaryDomain);
   const date = typeof row.time === 'string' ? row.time.slice(0, 10) : '';
   const lines: string[] = [
     '---',
@@ -73,22 +93,22 @@ function buildHnMd(row: any): string {
     `hn_id: ${yamlString(String(row.id ?? ''))}`,
     `hn_url: ${yamlString(row.hn_url)}`,
     `url: ${yamlString(row.url)}`,
-    `host: ${yamlString(row.host ?? 'news.ycombinator.com')}`,
-    `author: ${yamlString(row.author)}`,
+    `host: ${yamlString(host)}`,
+    `author: ${yamlString(author)}`,
     `score: ${Number(row.score ?? 0)}`,
     `comments: ${Number(row.comments ?? 0)}`,
     `date: ${yamlString(date)}`,
-    `primary_category: ${row.primary_category ?? 'null'}`,
-    `primary_domain: ${row.primary_domain ?? 'null'}`,
-    `tags: ${tags}`,
+    `primary_category: ${yamlScalar(primaryCategory)}`,
+    `primary_domain: ${yamlScalar(primaryDomain)}`,
+    `tags: ${JSON.stringify(tags)}`,
     'status: pending',
     '---',
     '',
     `# ${safeTitle(row.title)}`,
     '',
-    `▲ ${Number(row.score ?? 0)} · ${Number(row.comments ?? 0)} comments · by ${row.author ?? '?'} · ${date}`,
-    `**Host:** ${row.host ?? 'news.ycombinator.com'}`,
-    `**Category:** ${row.primary_category ?? '—'} · **Domain:** ${row.primary_domain ?? '—'}`,
+    `▲ ${Number(row.score ?? 0)} · ${Number(row.comments ?? 0)} comments · by ${author ?? '?'} · ${date}`,
+    `**Host:** ${host}`,
+    `**Category:** ${primaryCategory ?? '—'} · **Domain:** ${primaryDomain ?? '—'}`,
     '',
   ];
 
@@ -121,7 +141,11 @@ export async function exportHnMd(opts: ExportHnMdOptions = {}): Promise<ExportHn
 
   const db = await openStoriesDb();
   try {
-    const where = opts.onlyClassified ? 'WHERE primary_category IS NOT NULL' : '';
+    const where = opts.onlyClassified
+      ? `WHERE primary_category IS NOT NULL
+           AND TRIM(primary_category) != ''
+           AND LOWER(TRIM(primary_category)) != 'unclassified'`
+      : '';
     const stmt = db.prepare(`
       SELECT id, hn_url, url, title, author, score, comments, time,
              source, host, primary_category, primary_domain
@@ -129,25 +153,28 @@ export async function exportHnMd(opts: ExportHnMdOptions = {}): Promise<ExportHn
         ORDER BY time DESC
     `);
 
-    let exported = 0;
-    let skipped = 0;
+    try {
+      let exported = 0;
+      let skipped = 0;
 
-    while (stmt.step()) {
-      const row = stmt.getAsObject() as any;
-      const filename = `fhn_${row.id}.md`;
-      const filePath = path.join(outputDir, filename);
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        const filename = `fhn_${row.id}.md`;
+        const filePath = path.join(outputDir, filename);
 
-      if (!opts.overwrite && fs.existsSync(filePath)) {
-        skipped += 1;
-        continue;
+        if (!opts.overwrite && fs.existsSync(filePath)) {
+          skipped += 1;
+          continue;
+        }
+
+        fs.writeFileSync(filePath, buildHnMd(row), 'utf8');
+        exported += 1;
       }
 
-      fs.writeFileSync(filePath, buildHnMd(row), 'utf8');
-      exported += 1;
+      return { exported, skipped, outputDir };
+    } finally {
+      stmt.free();
     }
-
-    stmt.free();
-    return { exported, skipped, outputDir };
   } finally {
     db.close();
   }
