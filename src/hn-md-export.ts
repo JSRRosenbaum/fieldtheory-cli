@@ -16,6 +16,21 @@ export interface ExportHnMdResult {
   outputDir: string;
 }
 
+function columnExists(db: Database, table: string, column: string): boolean {
+  try {
+    const rows = db.exec(`PRAGMA table_info(${table})`);
+    const cols = rows[0]?.values ?? [];
+    return cols.some((col) => col[1] === column);
+  } catch {
+    return false;
+  }
+}
+
+function ensureColumn(db: Database, table: string, column: string, definition: string): void {
+  if (columnExists(db, table, column)) return;
+  db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
 function ensureStoriesSchema(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS stories (
@@ -38,9 +53,16 @@ function ensureStoriesSchema(db: Database): void {
       last_synced_at   TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_stories_time ON stories(time);
-    CREATE INDEX IF NOT EXISTS idx_stories_category ON stories(primary_category);
-    CREATE INDEX IF NOT EXISTS idx_stories_domain ON stories(primary_domain);
   `);
+
+  ensureColumn(db, 'stories', 'categories', 'TEXT');
+  ensureColumn(db, 'stories', 'primary_category', 'TEXT');
+  ensureColumn(db, 'stories', 'domains', 'TEXT');
+  ensureColumn(db, 'stories', 'primary_domain', 'TEXT');
+  ensureColumn(db, 'stories', 'last_synced_at', 'TEXT');
+
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_category ON stories(primary_category)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_stories_domain ON stories(primary_domain)');
 }
 
 async function openStoriesDb(): Promise<Database> {

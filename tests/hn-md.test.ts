@@ -112,6 +112,62 @@ async function seedStoriesDb(stories: HnStoryFixture[]): Promise<string> {
   }
 }
 
+async function seedLegacyStoriesDb(stories: HnStoryFixture[]): Promise<string> {
+  const { storiesIndexPath } = await import('../src/hn-paths.js');
+  const dbPath = storiesIndexPath();
+  const db = await createDb();
+
+  try {
+    db.run(`
+      CREATE TABLE stories (
+        id         TEXT PRIMARY KEY,
+        hn_url     TEXT NOT NULL,
+        url        TEXT,
+        title      TEXT NOT NULL,
+        author     TEXT,
+        score      INTEGER NOT NULL DEFAULT 0,
+        comments   INTEGER NOT NULL DEFAULT 0,
+        time       TEXT,
+        source     TEXT NOT NULL DEFAULT 'favorites',
+        host       TEXT,
+        fetched_text   TEXT,
+        fetched_status TEXT
+      );
+    `);
+
+    const stmt = db.prepare(`
+      INSERT INTO stories (
+        id, hn_url, url, title, author, score, comments, time,
+        source, host
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    try {
+      for (const story of stories) {
+        stmt.run([
+          story.id,
+          story.hn_url,
+          story.url,
+          story.title,
+          story.author ?? null,
+          story.score,
+          story.comments,
+          story.time,
+          story.source ?? 'favorites',
+          story.host ?? null,
+        ]);
+      }
+    } finally {
+      stmt.free();
+    }
+
+    saveDb(db, dbPath);
+    return dbPath;
+  } finally {
+    db.close();
+  }
+}
+
 const SEEDED_STORIES: HnStoryFixture[] = [
   {
     id: '101',
@@ -228,6 +284,27 @@ test('exportHnMd writes markdown files from a seeded stories DB', async () => {
     assert.match(newestStory, /tags: \["hn","web-dev","article"\]/);
     assert.match(newestStory, /\*\*Link:\*\* https:\/\/example\.com\/classified-story/);
     assert.match(newestStory, /\*\*HN Discussion:\*\* https:\/\/news\.ycombinator\.com\/item\?id=101/);
+  });
+});
+
+test('exportHnMd handles legacy stories.db files missing classification columns', async () => {
+  await withIsolatedHnDataDir(async () => {
+    await seedLegacyStoriesDb([SEEDED_STORIES[0]]);
+
+    const { hnMdDir } = await import('../src/hn-paths.js');
+    const outputDir = hnMdDir();
+    const result = await exportHnMd();
+    const filePath = path.join(outputDir, 'fhn_101.md');
+    const story = fs.readFileSync(filePath, 'utf8');
+    const classifiedOnlyResult = await exportHnMd({ onlyClassified: true });
+
+    assert.deepEqual(result, { exported: 1, skipped: 0, outputDir });
+    assert.deepEqual(classifiedOnlyResult, { exported: 0, skipped: 0, outputDir });
+    assert.equal(fs.existsSync(filePath), true);
+    assert.match(story, /# Classified Story/);
+    assert.match(story, /primary_category: null/);
+    assert.match(story, /primary_domain: null/);
+    assert.match(story, /tags: \["hn"\]/);
   });
 });
 
