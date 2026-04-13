@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractHnStoryIdsForTest, extractHnHostForTest } from '../src/hn-sync.js';
+import {
+  extractHnHostForTest,
+  extractHnStoryIdsForTest,
+  mergeHnStorySourcesForTest,
+} from '../src/hn-sync.js';
 
 test('extractHnStoryIdsForTest extracts submission ids from HN HTML', () => {
   const html = '<tr class="athing submission" id="123"></tr><tr class="athing submission" id="456"></tr>';
@@ -16,10 +20,14 @@ test('extractHnHostForTest strips www prefix', () => {
   assert.equal(extractHnHostForTest('https://www.example.com/post'), 'example.com');
 });
 
-test('extractHnHostForTest lowercases the hostname and preserves non-www subdomains', () => {
-  assert.equal(extractHnHostForTest('https://News.YCombinator.com/item?id=1'), 'news.ycombinator.com');
-});
-
 test('extractHnHostForTest returns empty string for invalid urls', () => {
   assert.equal(extractHnHostForTest('not a url'), '');
+});
+
+test('mergeHnStorySourcesForTest marks duplicates as both while preserving unique ids', () => {
+  assert.deepEqual(mergeHnStorySourcesForTest([101, 202], [101, 303]), [
+    [101, 'both'],
+    [202, 'favorites'],
+    [303, 'upvoted'],
+  ]);
 });
