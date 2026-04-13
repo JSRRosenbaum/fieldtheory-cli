@@ -45,6 +45,39 @@ async function createFirefoxCookieDb(
   return dir;
 }
 
+function firefoxBaseDirForHome(homeDir: string): string {
+  switch (process.platform) {
+    case 'darwin':
+      return path.join(homeDir, 'Library', 'Application Support', 'Firefox');
+    case 'win32':
+      return path.join(homeDir, 'AppData', 'Roaming', 'Mozilla', 'Firefox');
+    default:
+      return path.join(homeDir, '.mozilla', 'firefox');
+  }
+}
+
+function setHomeEnv(homeDir: string): () => void {
+  const originalHome = process.env.HOME;
+  const originalUserProfile = process.env.USERPROFILE;
+
+  process.env.HOME = homeDir;
+  process.env.USERPROFILE = homeDir;
+
+  return () => {
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
+
+    if (originalUserProfile === undefined) {
+      delete process.env.USERPROFILE;
+    } else {
+      process.env.USERPROFILE = originalUserProfile;
+    }
+  };
+}
+
 test('extractHnFirefoxUserCookie reads the HN user cookie', async () => {
   const profileDir = await createFirefoxCookieDb([
     { host: '.news.ycombinator.com', name: 'user', value: 'cookie123' },
@@ -52,10 +85,7 @@ test('extractHnFirefoxUserCookie reads the HN user cookie', async () => {
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(
-      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
-      'cookie123',
-    );
+    assert.equal(extractHnFirefoxUserCookie(profileDir), 'cookie123');
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
@@ -68,10 +98,7 @@ test('extractHnFirefoxUserCookie falls back to host without leading dot', async 
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(
-      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
-      'cookie456',
-    );
+    assert.equal(extractHnFirefoxUserCookie(profileDir), 'cookie456');
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
@@ -84,62 +111,41 @@ test('extractHnFirefoxUserCookie returns null when the cookie is absent', async 
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(
-      extractHnFirefoxUserCookie(profileDir, { ensureBackendAvailable: () => {} }),
-      null,
-    );
+    assert.equal(extractHnFirefoxUserCookie(profileDir), null);
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });
 
 test('extractHnFirefoxUserCookie auto-detects the Firefox profile dir when not provided', async () => {
-  const profileDir = await createFirefoxCookieDb([
-    { host: '.news.ycombinator.com', name: 'user', value: 'cookie789' },
-  ]);
-  let detectCalls = 0;
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-hn-firefox-home-'));
+  const firefoxDir = firefoxBaseDirForHome(homeDir);
+  const profileDir = path.join(firefoxDir, 'test.default-release');
+
+  fs.mkdirSync(firefoxDir, { recursive: true });
+  await createFirefoxCookieDb(
+    [{ host: '.news.ycombinator.com', name: 'user', value: 'cookie789' }],
+    profileDir,
+  );
+  fs.writeFileSync(
+    path.join(firefoxDir, 'profiles.ini'),
+    ['[Profile0]', 'Name=default-release', 'IsRelative=1', 'Path=test.default-release', ''].join('\n'),
+  );
 
   try {
     const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.equal(
-      extractHnFirefoxUserCookie(undefined, {
-        detectProfileDir: () => {
-          detectCalls += 1;
-          return profileDir;
-        },
-        ensureBackendAvailable: () => {},
-      }),
-      'cookie789',
-    );
-    assert.equal(detectCalls, 1);
+    const restoreHomeEnv = setHomeEnv(homeDir);
+    try {
+      assert.equal(extractHnFirefoxUserCookie(), 'cookie789');
+    } finally {
+      restoreHomeEnv();
+    }
   } finally {
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });
 
-test('extractHnFirefoxUserCookie surfaces supported runtime guidance when no Firefox backend is available', async () => {
-  const profileDir = await createFirefoxCookieDb([
-    { host: '.news.ycombinator.com', name: 'user', value: 'cookie999' },
-  ]);
-
-  try {
-    const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
-    assert.throws(
-      () =>
-        extractHnFirefoxUserCookie(profileDir, {
-          ensureBackendAvailable: () => {
-            throw new Error(
-              'Firefox on Windows requires Node.js 22.5+ or sqlite3 on PATH.\n' +
-                'Fix:\n' +
-                '  1. Upgrade to Node.js 22.5+ (recommended), or\n' +
-                '  2. Install sqlite3 and make sure it is on PATH, or\n' +
-                '  3. Pass cookies manually:  ft sync --cookies <ct0> <auth_token>',
-            );
-          },
-        }),
-      /Firefox on Windows requires Node\.js 22\.5\+ or sqlite3 on PATH/,
-    );
-  } finally {
-    fs.rmSync(profileDir, { recursive: true, force: true });
-  }
+test('extractHnFirefoxUserCookie exposes only the optional profileDir parameter', async () => {
+  const { extractHnFirefoxUserCookie } = await import('../src/hn-firefox-cookies.js');
+  assert.equal(extractHnFirefoxUserCookie.length, 1);
 });

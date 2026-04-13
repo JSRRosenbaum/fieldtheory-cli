@@ -32,11 +32,6 @@ interface NodeSqliteModule {
 
 let nodeSqliteModule: NodeSqliteModule | null | undefined;
 
-interface ExtractHnFirefoxUserCookieOptions {
-  detectProfileDir?: () => string | null;
-  ensureBackendAvailable?: () => void;
-}
-
 function loadNodeSqlite(): NodeSqliteModule | null {
   if (nodeSqliteModule !== undefined) return nodeSqliteModule;
   try {
@@ -119,17 +114,14 @@ function buildReadError(dbPath: string, error: unknown): Error {
 
 export function extractHnFirefoxUserCookie(
   profileDir?: string,
-  options: ExtractHnFirefoxUserCookieOptions = {},
 ): string | null {
-  const detectProfileDir = options.detectProfileDir ?? detectHnFirefoxProfileDir;
-  const ensureBackendAvailable = options.ensureBackendAvailable ?? ensureFirefoxCookieBackendAvailable;
-  const dir = profileDir ?? detectProfileDir();
+  const dir = profileDir ?? detectHnFirefoxProfileDir();
   if (!dir) return null;
 
   const dbPath = join(dir, 'cookies.sqlite');
   if (!existsSync(dbPath)) return null;
 
-  ensureBackendAvailable();
+  ensureFirefoxCookieBackendAvailable();
 
   const { snapshotPath, cleanup } = createFirefoxSnapshot(dbPath);
   try {
