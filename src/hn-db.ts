@@ -210,19 +210,44 @@ export async function getHnStats(): Promise<any> {
   }
 }
 
+function extractSearchTerms(query: string): string[] {
+  return Array.from(new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)));
+}
+
+function sanitizeFtsQuery(query: string): string {
+  const normalized = query.trim();
+  if (!normalized) return '';
+
+  const hasFts5Operator =
+    /[*{}:^"()\\+]/.test(normalized) ||
+    /(^|\s)-\S/.test(normalized) ||
+    /(^|\s)(AND|OR|NOT|NEAR)(\s|$)/i.test(normalized);
+
+  if (!hasFts5Operator) return normalized;
+
+  const sanitized = normalized
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((term) => term.replace(/"/g, ''))
+    .filter(Boolean)
+    .map((term) => `"${term}"`)
+    .join(' ');
+
+  return sanitized.trim();
+}
+
+function textMatchesSearchTerms(text: string | null | undefined, query: string): boolean {
+  if (!text) return false;
+
+  const lower = text.toLowerCase();
+  return extractSearchTerms(query).some((term) => lower.includes(term));
+}
+
 function buildSearchSnippet(text: string | null | undefined, query: string, maxLen = 140): string {
   const source = (text ?? '').replace(/\s+/g, ' ').trim();
   if (!source) return '';
 
-  const terms = Array.from(
-    new Set(
-      query
-        .toLowerCase()
-        .split(/\s+/)
-        .map((term) => term.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
-        .filter(Boolean)
-    )
-  );
+  const terms = extractSearchTerms(query);
 
   if (terms.length === 0) return source.slice(0, maxLen);
 
@@ -256,8 +281,11 @@ function buildSearchSnippet(text: string | null | undefined, query: string, maxL
 
 export async function searchHnStories(query: string, limit = 25): Promise<any[]> {
   const db = await openHnStoriesDb();
+  const sanitizedQuery = sanitizeFtsQuery(query);
 
   try {
+    if (!sanitizedQuery) return [];
+
     const stmt = db.prepare(`
       SELECT
         s.id,
@@ -270,6 +298,7 @@ export async function searchHnStories(query: string, limit = 25): Promise<any[]>
         s.author,
         s.primary_category,
         s.primary_domain,
+        s.fetched_text,
         bm25(stories_fts) AS search_score
       FROM stories_fts
       JOIN stories s ON s.rowid = stories_fts.rowid
@@ -277,14 +306,21 @@ export async function searchHnStories(query: string, limit = 25): Promise<any[]>
       ORDER BY search_score
       LIMIT ?
     `);
-    stmt.bind([query, limit]);
+    stmt.bind([sanitizedQuery, limit]);
 
     const results: any[] = [];
     while (stmt.step()) {
       const row = stmt.getAsObject() as any;
+      const fetchedText = typeof row.fetched_text === 'string' ? row.fetched_text : null;
+      const fallbackSnippetSource = [row.title, row.url, row.host].filter(Boolean).join(' — ');
+      delete row.fetched_text;
+
       results.push({
         ...row,
-        snip: buildSearchSnippet([row.title, row.url, row.host].filter(Boolean).join(' — '), query),
+        snip: buildSearchSnippet(
+          textMatchesSearchTerms(fetchedText, query) || !fallbackSnippetSource ? fetchedText : fallbackSnippetSource,
+          query
+        ),
       });
     }
     stmt.free();
