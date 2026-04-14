@@ -67,7 +67,6 @@ On first run, `ft sync` extracts your X session from Chrome and downloads your b
 | `ft classify` | Classify by category and domain using LLM |
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
-| `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
 | `ft model` | View or change the default LLM engine |
 
 ### Knowledge base
@@ -109,9 +108,6 @@ ft hn sync
 # Or pass your HN username explicitly
 ft hn sync --username <user>
 
-# Show HN sync status and data paths
-ft hn status
-
 # Search and explore your synced HN data
 ft hn search "sqlite wasm"
 ft hn list
@@ -131,7 +127,6 @@ Auth behavior:
 - If Firefox uses a non-default profile, pass `--firefox-profile-dir <path>` so HN cookie lookup matches the rest of the app's browser-driven UX.
 - If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
 - If no cookie is available, sync still succeeds but skips upvoted stories.
-- `ft hn status` shows the current HN data dir, cache/index presence, story counts, last sync time, and the favorites-vs-upvoted auth caveat.
 
 HN commands:
 
@@ -301,8 +296,6 @@ Session sync extracts cookies from your browser's local database. Use `ft sync -
 **Chrome session sync** reads cookies from Chrome's local database, uses them for the sync request, and discards them. Cookies are never stored separately.
 
 **OAuth tokens** are stored with `chmod 600` (owner-only). Treat `~/.ft-bookmarks/oauth-token.json` like a password.
-
-**HN sync auth differs from X sync.** HN favorites are public, but upvoted stories need the HN `user` cookie. Field Theory tries Firefox first, supports `--cookie` and `--firefox-profile-dir`, and never stores that cookie separately.
 
 **The default sync uses X's internal GraphQL API**, the same API that x.com uses in your browser. For the official v2 API, use `ft auth` + `ft sync --api`.
 
