@@ -153,10 +153,10 @@ HN commands:
 Use the `stars` namespace to sync and query your GitHub stars locally:
 
 ```bash
-# Sync your starred repos (requires GitHub CLI)
+# Sync your starred repos (requires `gh auth`)
 ft stars sync
 
-# Enrich with README text and language breakdowns
+# Enrich with README text and language data
 ft stars fetch-readmes
 
 # Search and explore
@@ -174,17 +174,17 @@ ft stars status
 
 Stars requirements and behavior:
 
-- `gh` must be installed and authenticated (`gh auth status`).
-- `ft stars sync` uses `gh api user/starred --paginate` to mirror your current GitHub stars into a local JSONL cache and SQLite index.
-- `ft stars fetch-readmes` uses `gh api` to fetch each repo README plus the GitHub languages breakdown.
+- `gh` must be installed and authenticated (`gh auth status`). `ft stars status` reports whether `gh` is authenticated, unauthenticated, or missing.
+- `ft stars sync` uses `gh api user/starred --paginate` to mirror your current GitHub stars into a local cache (`stars.jsonl`) and search index (`stars.db`).
+- `ft stars fetch-readmes` uses `gh api` to fetch each repo README plus GitHub language data.
 - `ft stars classify` uses the same local LLM CLI flow as bookmarks/HN classification (`claude` or `codex`).
 
 Stars commands:
 
 | Command | Description |
 |---------|-------------|
-| `ft stars sync` | Sync your GitHub stars into the local Stars database |
-| `ft stars fetch-readmes` | Fetch README text and language breakdowns for synced stars |
+| `ft stars sync` | Sync your GitHub stars into the local Stars cache and index |
+| `ft stars fetch-readmes` | Fetch README text and language data for synced stars |
 | `ft stars classify` | Classify starred repos by category and domain |
 | `ft stars search <query>` | Full-text search starred repos |
 | `ft stars list` | List starred repos with filters |
@@ -194,7 +194,7 @@ Stars commands:
 | `ft stars domains` | Show Stars domain distribution |
 | `ft stars md` | Export starred repos as markdown notes |
 | `ft stars path` | Print the Stars data directory |
-| `ft stars status` | Show Stars sync status, files, and `gh` auth state |
+| `ft stars status` | Show Stars data, cache/index paths, sync totals, and `gh` auth state |
 
 ## Agent integration
 
@@ -240,8 +240,8 @@ All data is stored locally at `~/.ft-bookmarks/`:
     stories.db            # SQLite index for HN stories
     md/                   # markdown export for ft hn md
   stars/                  # GitHub Stars data (ft stars ...)
-    stars.jsonl           # raw GitHub stars cache
-    stars.db              # SQLite index for starred repos
+    stars.jsonl           # raw GitHub stars cache file
+    stars.db              # SQLite search index for starred repos
     stars-meta.json       # last sync metadata
     md/                   # markdown export for ft stars md
 ```

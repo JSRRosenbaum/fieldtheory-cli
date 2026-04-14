@@ -543,8 +543,10 @@ function ghAuthSummary(): string {
       timeout: 5_000,
     });
     return 'authenticated';
-  } catch {
-    return 'not authenticated';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+      ? 'not installed'
+      : 'not authenticated';
   }
 }
 
@@ -1763,7 +1765,7 @@ Auth:
 
   stars
     .command('sync')
-    .description('Sync your GitHub stars into the local Stars database (requires gh CLI auth)')
+    .description('Sync your GitHub stars into the local Stars cache and index (requires gh auth)')
     .action(safe(async () => {
       process.stderr.write('Syncing GitHub stars with gh api...\n');
       const result = await syncStars({
@@ -1781,7 +1783,7 @@ Auth:
 
   stars
     .command('fetch-readmes')
-    .description('Fetch README text and language breakdowns for synced GitHub stars (requires gh CLI auth)')
+    .description('Fetch README text and language data for synced GitHub stars (requires gh auth)')
     .option('--limit <n>', 'Only fetch up to N repos', (v: string) => Number(v))
     .option('--concurrency <n>', 'Parallel GitHub API requests', (v: string) => Number(v), 4)
     .option('--force', 'Re-fetch repos even when readme_status is already set', false)
@@ -2001,31 +2003,31 @@ Auth:
 
   stars
     .command('path')
-    .description('Print the Stars data directory path')
+    .description('Print the Stars data directory')
     .action(() => {
       console.log(starsDataDir());
     });
 
   stars
     .command('status')
-    .description('Show Stars sync status and data location')
+    .description('Show Stars data, cache/index paths, and sync status')
     .action(safe(async () => {
       const hasData = fs.existsSync(starsCachePath()) || fs.existsSync(starsIndexPath());
       const meta = readStarsMeta();
       const stats = hasData ? await getStarsStats() : null;
-      console.log(`\n  Data:         ${starsDataDir()}`);
-      console.log(`  Cache:        ${fs.existsSync(starsCachePath()) ? starsCachePath() : '(missing)'}`);
-      console.log(`  Index:        ${fs.existsSync(starsIndexPath()) ? starsIndexPath() : '(missing)'}`);
-      console.log(`  Markdown:     ${starsMdDir()}`);
+      console.log(`\n  Data dir:      ${starsDataDir()}`);
+      console.log(`  Cache file:    ${fs.existsSync(starsCachePath()) ? starsCachePath() : '(missing)'}`);
+      console.log(`  Search index:  ${fs.existsSync(starsIndexPath()) ? starsIndexPath() : '(missing)'}`);
+      console.log(`  Markdown dir:  ${starsMdDir()}`);
       console.log(`  gh auth:      ${ghAuthSummary()}`);
-      console.log(`  Last sync:    ${formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null)}`);
+      console.log(`  Last sync:     ${formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null)}`);
       if (meta) {
-        console.log(`  Last totals:  api=${formatStarsNumber(Number(meta.totalFromApi ?? 0))} added=${formatStarsNumber(Number(meta.added ?? 0))} updated=${formatStarsNumber(Number(meta.updated ?? 0))} unstarred=${formatStarsNumber(Number(meta.unstarred ?? 0))}`);
+        console.log(`  Last sync totals: api=${formatStarsNumber(Number(meta.totalFromApi ?? 0))} added=${formatStarsNumber(Number(meta.added ?? 0))} updated=${formatStarsNumber(Number(meta.updated ?? 0))} unstarred=${formatStarsNumber(Number(meta.unstarred ?? 0))}`);
       }
       if (stats) {
-        console.log(`  Active repos: ${formatStarsNumber(stats.total)} (${formatStarsNumber(stats.classified)} classified, ${formatStarsNumber(stats.withReadme)} with README)`);
+        console.log(`  Indexed repos: ${formatStarsNumber(stats.total)} active (${formatStarsNumber(stats.classified)} classified, ${formatStarsNumber(stats.withReadme)} with README)`);
       } else {
-        console.log('  Active repos: 0');
+        console.log('  Indexed repos: 0 active');
       }
     }));
 

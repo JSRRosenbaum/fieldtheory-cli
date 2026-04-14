@@ -34,7 +34,7 @@ const BASE_STAR = {
   unstarredAt: null,
 };
 
-function restoreEnv(name: 'FT_DATA_DIR' | 'FT_STARS_DATA_DIR' | 'FSTAR_DATA_DIR', value: string | undefined): void {
+function restoreEnv(name: 'FT_DATA_DIR' | 'FT_STARS_DATA_DIR' | 'FSTAR_DATA_DIR' | 'PATH', value: string | undefined): void {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
 }
@@ -149,15 +149,51 @@ test('ft stars status reports sync metadata and indexed repo counts when Stars d
     };
 
     await program.parseAsync(['node', 'ft', 'stars', 'status']);
-    assert.match(output, /Data:\s+.*stars/i);
+    assert.match(output, /Data dir:\s+.*stars/i);
+    assert.match(output, /Cache file:\s+.*stars\.jsonl/i);
+    assert.match(output, /Search index:\s+.*stars\.db/i);
+    assert.match(output, /Markdown dir:\s+.*stars[\\/]md/i);
     assert.match(output, /Last sync:\s+2026-04-12/i);
-    assert.match(output, /Last totals:\s+api=1 added=1 updated=0 unstarred=0/i);
-    assert.match(output, /Active repos:\s+1 \(1 classified, 1 with README\)/i);
+    assert.match(output, /Last sync totals:\s+api=1 added=1 updated=0 unstarred=0/i);
+    assert.match(output, /Indexed repos:\s+1 active \(1 classified, 1 with README\)/i);
   } finally {
     console.log = origLog;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     restoreEnv('FT_DATA_DIR', oldRoot);
     restoreEnv('FT_STARS_DATA_DIR', oldStars);
     restoreEnv('FSTAR_DATA_DIR', oldLegacy);
+  }
+});
+
+test('ft stars status reports missing gh as not installed', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-stars-cli-status-missing-gh-'));
+  const oldRoot = process.env.FT_DATA_DIR;
+  const oldStars = process.env.FT_STARS_DATA_DIR;
+  const oldLegacy = process.env.FSTAR_DATA_DIR;
+  const oldPath = process.env.PATH;
+  process.env.FT_DATA_DIR = path.join(tmpRoot, 'root');
+  process.env.FT_STARS_DATA_DIR = path.join(tmpRoot, 'stars');
+  delete process.env.FSTAR_DATA_DIR;
+  process.env.PATH = '';
+
+  let output = '';
+  const origLog = console.log;
+
+  try {
+    const { buildCli } = await import('../src/cli.js');
+    const program = buildCli();
+    console.log = (...args: any[]) => {
+      output += `${args.join(' ')}\n`;
+    };
+
+    await program.parseAsync(['node', 'ft', 'stars', 'status']);
+    assert.match(output, /gh auth:\s+not installed/i);
+  } finally {
+    console.log = origLog;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    restoreEnv('FT_DATA_DIR', oldRoot);
+    restoreEnv('FT_STARS_DATA_DIR', oldStars);
+    restoreEnv('FSTAR_DATA_DIR', oldLegacy);
+    restoreEnv('PATH', oldPath);
   }
 });
