@@ -488,7 +488,7 @@ function requireStarsData(): boolean {
   No GitHub stars synced yet.
 
   Run:
-    ft stars sync
+    ft gh-stars sync
 `);
     return false;
   }
@@ -1757,13 +1757,13 @@ Auth:
       console.log(hnDataDir());
     });
 
-  // ── stars ────────────────────────────────────────────────────────────────
+  // ── gh-stars ─────────────────────────────────────────────────────────────
 
-  const stars = program
-    .command('stars')
+  const ghStars = program
+    .command('gh-stars')
     .description('GitHub stars commands');
 
-  stars
+  ghStars
     .command('sync')
     .description('Sync your GitHub stars into the local Stars cache and index (requires gh auth)')
     .action(safe(async () => {
@@ -1781,7 +1781,7 @@ Auth:
       console.log(`  Data:              ${starsDataDir()}`);
     }));
 
-  stars
+  ghStars
     .command('fetch-readmes')
     .description('Fetch README text and language data for synced GitHub stars (requires gh auth)')
     .option('--limit <n>', 'Only fetch up to N repos', (v: string) => Number(v))
@@ -1807,7 +1807,7 @@ Auth:
       console.log(`  Took:       ${(result.elapsedMs / 1000).toFixed(1)}s`);
     }));
 
-  stars
+  ghStars
     .command('classify')
     .description('Classify starred GitHub repos by category and domain using LLM (requires claude or codex CLI)')
     .option('--limit <n>', 'Only classify up to N repos', (v: string) => Number(v))
@@ -1847,7 +1847,7 @@ Auth:
       console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
     }));
 
-  stars
+  ghStars
     .command('search <query...>')
     .description('Full-text search starred GitHub repos')
     .option('--language <name>', 'Filter by primary language')
@@ -1876,7 +1876,7 @@ Auth:
       }
     }));
 
-  stars
+  ghStars
     .command('list')
     .description('List starred GitHub repos with filters')
     .option('--query <query>', 'Text query')
@@ -1921,7 +1921,7 @@ Auth:
       }
     }));
 
-  stars
+  ghStars
     .command('show <repo>')
     .description('Show one starred GitHub repo in detail')
     .option('--json', 'JSON output')
@@ -1954,7 +1954,7 @@ Auth:
       }
     }));
 
-  stars
+  ghStars
     .command('stats')
     .description('Show aggregate stats for your starred GitHub repos')
     .action(safe(async () => {
@@ -1969,7 +1969,7 @@ Auth:
       for (const entry of stats.topTopics) console.log(`    ${entry.topic.padEnd(20)} ${entry.count}`);
     }));
 
-  stars
+  ghStars
     .command('categories')
     .description('Show starred GitHub repo category distribution')
     .action(safe(async () => {
@@ -1977,7 +1977,7 @@ Auth:
       printStarsDistribution(await getStarsCategoryCounts());
     }));
 
-  stars
+  ghStars
     .command('domains')
     .description('Show starred GitHub repo domain distribution')
     .action(safe(async () => {
@@ -1985,7 +1985,7 @@ Auth:
       printStarsDistribution(await getStarsDomainCounts());
     }));
 
-  stars
+  ghStars
     .command('md')
     .description('Export starred GitHub repos as markdown notes')
     .option('-o, --output <dir>', 'Output directory')
@@ -2001,14 +2001,14 @@ Auth:
       console.log(`  Output:  ${result.outputDir}`);
     }));
 
-  stars
+  ghStars
     .command('path')
     .description('Print the Stars data directory')
     .action(() => {
       console.log(starsDataDir());
     });
 
-  stars
+  ghStars
     .command('status')
     .description('Show Stars data, cache/index paths, and sync status')
     .action(safe(async () => {

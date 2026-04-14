@@ -39,16 +39,16 @@ function restoreEnv(name: 'FT_DATA_DIR' | 'FT_STARS_DATA_DIR' | 'FSTAR_DATA_DIR'
   else process.env[name] = value;
 }
 
-test('ft stars namespace is registered with expected subcommands', async () => {
+test('ft gh-stars namespace is registered with expected subcommands', async () => {
   const { buildCli } = await import('../src/cli.js');
   const program = buildCli();
-  const stars = program.commands.find((c: any) => c.name() === 'stars');
-  assert.ok(stars, 'stars command should be registered');
-  const names = stars.commands.map((c: any) => c.name()).sort();
+  const ghStars = program.commands.find((c: any) => c.name() === 'gh-stars');
+  assert.ok(ghStars, 'gh-stars command should be registered');
+  const names = ghStars.commands.map((c: any) => c.name()).sort();
   assert.deepEqual(names, ['categories', 'classify', 'domains', 'fetch-readmes', 'list', 'md', 'path', 'search', 'show', 'stats', 'status', 'sync']);
 });
 
-test('ft stars path prints starsDataDir()', async () => {
+test('ft gh-stars path prints starsDataDir()', async () => {
   const oldRoot = process.env.FT_DATA_DIR;
   const oldStars = process.env.FT_STARS_DATA_DIR;
   const oldLegacy = process.env.FSTAR_DATA_DIR;
@@ -66,7 +66,7 @@ test('ft stars path prints starsDataDir()', async () => {
   };
 
   try {
-    await program.parseAsync(['node', 'ft', 'stars', 'path']);
+    await program.parseAsync(['node', 'ft', 'gh-stars', 'path']);
     assert.ok(output.includes(starsDataDir()), `expected output to include ${starsDataDir()}`);
   } finally {
     console.log = origLog;
@@ -76,17 +76,17 @@ test('ft stars path prints starsDataDir()', async () => {
   }
 });
 
-test('ft stars classify is registered and shows LLM-oriented help text', async () => {
+test('ft gh-stars classify is registered and shows LLM-oriented help text', async () => {
   const { buildCli } = await import('../src/cli.js');
   const program = buildCli();
-  const stars = program.commands.find((c: any) => c.name() === 'stars');
-  assert.ok(stars, 'stars command should be registered');
-  const classify = stars.commands.find((c: any) => c.name() === 'classify');
-  assert.ok(classify, 'stars classify command should be registered');
+  const ghStars = program.commands.find((c: any) => c.name() === 'gh-stars');
+  assert.ok(ghStars, 'gh-stars command should be registered');
+  const classify = ghStars.commands.find((c: any) => c.name() === 'classify');
+  assert.ok(classify, 'gh-stars classify command should be registered');
   assert.match(classify.description(), /LLM/i);
 });
 
-test('ft stars classify prints a helpful message when no Stars data exists', async () => {
+test('ft gh-stars classify prints a helpful message when no Stars data exists', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-stars-cli-empty-'));
   const oldRoot = process.env.FT_DATA_DIR;
   const oldStars = process.env.FT_STARS_DATA_DIR;
@@ -104,9 +104,9 @@ test('ft stars classify prints a helpful message when no Stars data exists', asy
   };
 
   try {
-    await program.parseAsync(['node', 'ft', 'stars', 'classify']);
+    await program.parseAsync(['node', 'ft', 'gh-stars', 'classify']);
     assert.match(output, /No GitHub stars synced yet/i);
-    assert.match(output, /ft stars sync/i);
+    assert.match(output, /ft gh-stars sync/i);
   } finally {
     console.log = origLog;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -116,7 +116,7 @@ test('ft stars classify prints a helpful message when no Stars data exists', asy
   }
 });
 
-test('ft stars status reports sync metadata and indexed repo counts when Stars data exists', async () => {
+test('ft gh-stars status reports sync metadata and indexed repo counts when Stars data exists', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-stars-cli-status-'));
   const oldRoot = process.env.FT_DATA_DIR;
   const oldStars = process.env.FT_STARS_DATA_DIR;
@@ -148,7 +148,7 @@ test('ft stars status reports sync metadata and indexed repo counts when Stars d
       output += `${args.join(' ')}\n`;
     };
 
-    await program.parseAsync(['node', 'ft', 'stars', 'status']);
+    await program.parseAsync(['node', 'ft', 'gh-stars', 'status']);
     assert.match(output, /Data dir:\s+.*stars/i);
     assert.match(output, /Cache file:\s+.*stars\.jsonl/i);
     assert.match(output, /Search index:\s+.*stars\.db/i);
@@ -165,7 +165,7 @@ test('ft stars status reports sync metadata and indexed repo counts when Stars d
   }
 });
 
-test('ft stars status reports missing gh as not installed', async () => {
+test('ft gh-stars status reports missing gh as not installed', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-stars-cli-status-missing-gh-'));
   const oldRoot = process.env.FT_DATA_DIR;
   const oldStars = process.env.FT_STARS_DATA_DIR;
@@ -186,7 +186,7 @@ test('ft stars status reports missing gh as not installed', async () => {
       output += `${args.join(' ')}\n`;
     };
 
-    await program.parseAsync(['node', 'ft', 'stars', 'status']);
+    await program.parseAsync(['node', 'ft', 'gh-stars', 'status']);
     assert.match(output, /gh auth:\s+not installed/i);
   } finally {
     console.log = origLog;
