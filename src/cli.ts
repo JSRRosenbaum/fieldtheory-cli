@@ -45,6 +45,7 @@ import {
 import { exportHnMd } from './hn-md-export.js';
 import { hnDataDir, storiesIndexPath } from './hn-paths.js';
 import { classifyHnCategoriesWithLlm, classifyHnDomainsWithLlm } from './hn-classify-llm.js';
+import { getHnStatusView, formatHnStatus } from './hn-status.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -1496,12 +1497,21 @@ export function buildCli() {
 
   hn
     .command('sync')
-    .description('Scrape favorites and upvoted stories from Hacker News')
+    .description('Sync Hacker News favorites and, when auth is available, upvoted stories')
     .requiredOption('-u, --username <id>', 'Your HN username')
-    .option('--cookie <value>', 'HN session cookie (auto-extracted from Firefox if omitted)')
-    .option('--firefox-profile-dir <path>', 'Firefox profile directory to read HN cookie from')
-    .option('--no-upvoted', 'Skip upvoted stories')
-    .option('--no-favorites', 'Skip favorites')
+    .option('--cookie <value>', 'HN user cookie for authenticated upvoted sync (favorites are public)')
+    .option('--firefox-profile-dir <path>', 'Firefox profile directory to read the HN cookie from')
+    .option('--no-upvoted', 'Skip upvoted stories (best-effort by default)')
+    .option('--no-favorites', 'Skip favorites (favorites are public)')
+    .addHelpText('after', `
+
+Auth:
+  Favorites are public and always sync without a cookie.
+  Upvoted stories are best-effort: ft first checks Firefox for the HN user cookie,
+  or you can pass it directly with --cookie.
+  If Firefox uses a non-default profile, pass --firefox-profile-dir.
+  If no cookie is available, sync still succeeds and skips upvoted stories.
+`)
     .action(safe(async (options) => {
       const result = await syncHn({
         username: options.username,
@@ -1518,6 +1528,14 @@ export function buildCli() {
       console.log(`  Total:      ${result.totalStories} unique stories`);
       console.log(`  Enriched:   ${result.enriched} (${result.failed} failed)`);
       console.log(`  Took:       ${(result.elapsedMs / 1000).toFixed(1)}s`);
+    }));
+
+  hn
+    .command('status')
+    .description('Show Hacker News sync status and data location')
+    .action(safe(async () => {
+      const view = await getHnStatusView();
+      console.log(formatHnStatus(view));
     }));
 
   hn

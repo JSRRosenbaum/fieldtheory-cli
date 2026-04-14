@@ -168,7 +168,7 @@ test('syncHn merges favorites and upvoted, preserves prior enrichment, writes ca
     }
 
     assert.match(progress.join('\n'), /Scraping favorites \(public\)\.\.\./);
-    assert.match(progress.join('\n'), /Scraping upvoted \(with Firefox cookie\)\.\.\./);
+    assert.match(progress.join('\n'), /Scraping upvoted \(Firefox cookie\)\.\.\./);
   });
 });
 
@@ -212,7 +212,76 @@ test('syncHn emits a useful note and skips upvoted when no HN cookie is availabl
     assert.deepEqual(pageCalls, ['https://news.ycombinator.com/favorites?id=pg']);
     assert.match(
       progress.join('\n'),
-      /No HN cookie found in Firefox — skipping upvoted \(use --cookie to provide one\)/,
+      /No HN cookie found in Firefox — skipping upvoted \(favorites are public; use --cookie or --firefox-profile-dir\)/,
     );
+  });
+});
+
+test('syncHn notes when upvoted auth comes from --cookie or a specific Firefox profile', async () => {
+  await withIsolatedHnDataDir(async () => {
+    const { syncHn } = await import('../src/hn-sync.js');
+
+    const providedCookieProgress: string[] = [];
+    await syncHn(
+      {
+        username: 'pg',
+        cookie: 'cookie-123',
+        skipFavorites: true,
+        onProgress: (message) => providedCookieProgress.push(message),
+      },
+      {
+        fetchPage: async (url, cookie) => {
+          assert.equal(url, 'https://news.ycombinator.com/upvoted?id=pg');
+          assert.equal(cookie, 'cookie-123');
+          return hnHtml([505]);
+        },
+        getHnCookie: async () => {
+          throw new Error('should not read Firefox when --cookie is provided');
+        },
+        fetchFirebaseItem: async (id) => ({
+          id,
+          type: 'story',
+          url: `https://example.com/story-${id}`,
+          title: `Story ${id}`,
+          by: 'author',
+          score: 1,
+          descendants: 0,
+          time: 1712003000,
+        }),
+      },
+    );
+    assert.match(providedCookieProgress.join('\n'), /Scraping upvoted \(provided cookie\)\.\.\./);
+
+    const firefoxProfileProgress: string[] = [];
+    await syncHn(
+      {
+        username: 'pg',
+        firefoxProfileDir: '/tmp/firefox-profile',
+        skipFavorites: true,
+        onProgress: (message) => firefoxProfileProgress.push(message),
+      },
+      {
+        fetchPage: async (url, cookie) => {
+          assert.equal(url, 'https://news.ycombinator.com/upvoted?id=pg');
+          assert.equal(cookie, 'cookie-456');
+          return hnHtml([606]);
+        },
+        getHnCookie: async (profileDir) => {
+          assert.equal(profileDir, '/tmp/firefox-profile');
+          return 'cookie-456';
+        },
+        fetchFirebaseItem: async (id) => ({
+          id,
+          type: 'story',
+          url: `https://example.com/story-${id}`,
+          title: `Story ${id}`,
+          by: 'author',
+          score: 1,
+          descendants: 0,
+          time: 1712003000,
+        }),
+      },
+    );
+    assert.match(firefoxProfileProgress.join('\n'), /Scraping upvoted \(Firefox cookie \(\/tmp\/firefox-profile\)\)\.\.\./);
   });
 });

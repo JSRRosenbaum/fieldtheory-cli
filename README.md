@@ -103,8 +103,11 @@ On first run, `ft sync` extracts your X session from Chrome and downloads your b
 Use the `hn` namespace to sync and query your Hacker News activity locally:
 
 ```bash
-# Sync public favorites, plus upvoted stories when auth is available
+# Sync public favorites, plus best-effort upvoted stories when auth is available
 ft hn sync --username <user>
+
+# Show HN sync status and data paths
+ft hn status
 
 # Search and explore your synced HN data
 ft hn search "sqlite wasm"
@@ -120,15 +123,17 @@ ft hn path
 Auth behavior:
 
 - `ft hn sync --username <user>` always syncs favorites. HN favorites are public, so no cookie is required for that part.
-- Upvoted stories require authentication. The CLI looks for the HN `user` cookie in Firefox first.
-- If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
+- Upvoted stories are best-effort. The CLI first looks for the HN `user` cookie in Firefox, then falls back to `--cookie` if you pass one explicitly.
+- If Firefox uses a non-default profile, pass `--firefox-profile-dir <path>` so HN cookie lookup matches the rest of the app's browser-driven UX.
 - If no cookie is available, sync still succeeds but skips upvoted stories.
+- `ft hn status` shows the current HN data dir, cache/index presence, story counts, last sync time, and the favorites-vs-upvoted auth caveat.
 
 HN commands:
 
 | Command | Description |
 |---------|-------------|
 | `ft hn sync --username <user>` | Sync HN favorites and, when authenticated, upvoted stories |
+| `ft hn status` | Show HN sync status, data files, counts, and auth caveats |
 | `ft hn search <query>` | Full-text search synced HN stories |
 | `ft hn list` | List synced HN stories |
 | `ft hn stats` | Show HN story, author, host, and scoring stats |
@@ -230,6 +235,8 @@ Session sync extracts cookies from your browser's local database. Use `ft sync -
 **Chrome session sync** reads cookies from Chrome's local database, uses them for the sync request, and discards them. Cookies are never stored separately.
 
 **OAuth tokens** are stored with `chmod 600` (owner-only). Treat `~/.ft-bookmarks/oauth-token.json` like a password.
+
+**HN sync auth differs from X sync.** HN favorites are public, but upvoted stories need the HN `user` cookie. Field Theory tries Firefox first, supports `--cookie` and `--firefox-profile-dir`, and never stores that cookie separately.
 
 **The default sync uses X's internal GraphQL API**, the same API that x.com uses in your browser. For the official v2 API, use `ft auth` + `ft sync --api`.
 

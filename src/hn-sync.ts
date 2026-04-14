@@ -152,11 +152,17 @@ function readHnCookieWithSqlite3(snapshotPath: string): string | null {
 
 function buildFirefoxReadError(dbPath: string, error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
+  const needsNativeSqliteHint =
+    process.platform === 'win32' &&
+    /sqlite3|ENOENT/i.test(message);
   return new Error(
     `Could not read Firefox cookies database.\n` +
     `Path: ${dbPath}\n` +
     `Error: ${message}\n` +
-    'If Firefox is open, try closing it and retrying.'
+    (needsNativeSqliteHint
+      ? 'Fix: Use Node.js 22.5+ on Windows, or install sqlite3 on PATH.\n'
+      : '') +
+    'If Firefox is open, try closing it and retrying, or pass --cookie explicitly.'
   );
 }
 
@@ -191,6 +197,22 @@ export function extractHnFirefoxUserCookie(profileDir?: string): string | null {
 
 export async function getHnCookie(profileDir?: string): Promise<string | null> {
   return extractHnFirefoxUserCookie(profileDir);
+}
+
+async function resolveUpvotedCookie(
+  opts: HnSyncOptions,
+  resolveHnCookie: (profileDir?: string) => Promise<string | null>,
+): Promise<{ cookie: string | null; source: 'provided' | 'firefox' | 'none' }> {
+  if (opts.cookie) {
+    return { cookie: opts.cookie, source: 'provided' };
+  }
+
+  const cookie = await resolveHnCookie(opts.firefoxProfileDir);
+  if (cookie) {
+    return { cookie, source: 'firefox' };
+  }
+
+  return { cookie: null, source: 'none' };
 }
 
 async function httpGet(url: string, cookie?: string): Promise<string> {
@@ -526,13 +548,21 @@ export async function syncHn(opts: HnSyncOptions, deps: HnSyncDependencies = {})
   }
 
   if (!opts.skipUpvoted) {
-    const cookie = opts.cookie ?? await resolveHnCookie(opts.firefoxProfileDir);
-    if (cookie) {
-      opts.onProgress?.('Scraping upvoted (with Firefox cookie)...');
-      upvotedIds = await scrapeAllPages(`${HN_BASE}/upvoted?id=${opts.username}`, fetchPage, sleep, cookie);
+    const resolved = await resolveUpvotedCookie(opts, resolveHnCookie);
+    if (resolved.cookie) {
+      const sourceLabel = resolved.source === 'provided'
+        ? 'provided cookie'
+        : opts.firefoxProfileDir
+          ? `Firefox cookie (${opts.firefoxProfileDir})`
+          : 'Firefox cookie';
+      opts.onProgress?.(`Scraping upvoted (${sourceLabel})...`);
+      upvotedIds = await scrapeAllPages(`${HN_BASE}/upvoted?id=${opts.username}`, fetchPage, sleep, resolved.cookie);
       opts.onProgress?.(`  Found ${upvotedIds.length} upvoted stories`);
     } else {
-      opts.onProgress?.('  No HN cookie found in Firefox — skipping upvoted (use --cookie to provide one)');
+      const firefoxHint = opts.firefoxProfileDir
+        ? `No HN cookie found in Firefox profile ${opts.firefoxProfileDir}`
+        : 'No HN cookie found in Firefox';
+      opts.onProgress?.(`  ${firefoxHint} — skipping upvoted (favorites are public; use --cookie or --firefox-profile-dir)`);
     }
   }
 
