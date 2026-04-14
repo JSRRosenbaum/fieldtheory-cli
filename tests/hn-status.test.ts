@@ -27,14 +27,14 @@ test('formatHnStatus produces a multi-source style summary with auth caveats', (
   });
 
   assert.match(text, /^Hacker News/);
-  assert.match(text, /stories: 12/);
-  assert.match(text, /favorites: 10/);
-  assert.match(text, /upvoted: 4/);
-  assert.match(text, /overlap: 2/);
-  assert.match(text, /last sync: 2026-04-14T12:34:56Z/);
-  assert.match(text, /data dir: \/tmp\/ft\/hn/);
-  assert.match(text, /cache: present \(\/tmp\/ft\/hn\/stories\.jsonl\)/);
-  assert.match(text, /index: present \(\/tmp\/ft\/hn\/stories\.db\)/);
+  assert.match(text, /stories:\s+12/);
+  assert.match(text, /favorites:\s+10/);
+  assert.match(text, /upvoted:\s+4/);
+  assert.match(text, /overlap:\s+2/);
+  assert.match(text, /last sync:\s+2026-04-14T12:34:56Z/);
+  assert.match(text, /data dir:\s+\/tmp\/ft\/hn/);
+  assert.match(text, /cache:\s+present \(\/tmp\/ft\/hn\/stories\.jsonl\)/);
+  assert.match(text, /index:\s+present \(\/tmp\/ft\/hn\/stories\.db\)/);
   assert.match(text, /favorites are public; upvoted sync is best-effort via Firefox cookie or --cookie/);
   assert.match(text, /pass --firefox-profile-dir if Firefox uses a non-default profile/);
 });
