@@ -87,7 +87,7 @@ function createSpinner(renderLine: () => string): { update: () => void; stop: ()
     process.stderr.write('\n');
   };
 
-  // Graceful interrupt — stop spinner, show friendly message
+  // Graceful interrupt: stop the spinner and print a friendly resume hint.
   const onSigint = () => {
     stop();
     console.log('\n  Interrupted. Your data is safe \u2014 progress has been saved.');
@@ -1402,7 +1402,7 @@ export function buildCli() {
       console.log(JSON.stringify(result, null, 2));
     }));
 
-  // ── ft md ── Export bookmarks as markdown files ────────────────────────
+  // ── md ── Export bookmarks as markdown files ────────────────────────────
 
   program
     .command('md')
@@ -1426,7 +1426,7 @@ export function buildCli() {
       console.log(`\n  Open in your markdown viewer:\n  ${mdDir()}`);
     }));
 
-  // ── ft wiki ── Compile Karpathy-style knowledge base ────────────────────
+  // ── wiki ── Compile Karpathy-style knowledge base ───────────────────────
 
   program
     .command('wiki')
@@ -1483,7 +1483,7 @@ export function buildCli() {
       }
     }));
 
-  // ── ft ask ── Q&A against the knowledge base ──────────────────────────
+  // ── ask ── Q&A against the knowledge base ───────────────────────────────
 
   program
     .command('ask')
@@ -1521,7 +1521,7 @@ export function buildCli() {
       }
     }));
 
-  // ── ft lint ── Health-check the markdown wiki ─────────────────────────
+  // ── lint ── Health-check the markdown wiki ──────────────────────────────
 
   program
     .command('lint')
@@ -2058,7 +2058,7 @@ Auth:
       }
     }));
 
-  // ── hidden backward-compat aliases ────────────────────────────────────
+  // ── backward-compat aliases ─────────────────────────────────────────────
 
   const bookmarksAlias = program.command('bookmarks').description('(alias) Bookmark commands').helpOption(false);
   for (const cmd of ['sync', 'search', 'list', 'show', 'stats', 'viz', 'classify', 'classify-domains',
