@@ -690,7 +690,7 @@ export function buildCli() {
       showWhatsNew();
     });
 
-  // ── sync ────────────────────────────────────────────────────────────────
+  // ── base bookmarks: sync and repair ─────────────────────────────────────
 
   program
     .command('sync')
@@ -1040,7 +1040,7 @@ export function buildCli() {
       }
     });
 
-  // ── search ──────────────────────────────────────────────────────────────
+  // ── base bookmarks: search and browse ───────────────────────────────────
 
   program
     .command('search')
@@ -1174,7 +1174,7 @@ export function buildCli() {
       console.log(await renderViz());
     }));
 
-  // ── classify ────────────────────────────────────────────────────────────
+  // ── base bookmarks: classify and inspect ────────────────────────────────
 
   program
     .command('classify')
@@ -1457,7 +1457,7 @@ export function buildCli() {
       console.log(JSON.stringify(result, null, 2));
     }));
 
-  // ── md ── Export bookmarks as markdown files ────────────────────────────
+  // ── knowledge base ──────────────────────────────────────────────────────
 
   program
     .command('md')
@@ -1611,7 +1611,7 @@ export function buildCli() {
       }
     }));
 
-  // ── skill ──────────────────────────────────────────────────────────────
+  // ── agent utility ───────────────────────────────────────────────────────
 
   const skill = program
     .command('skill')
@@ -1659,6 +1659,8 @@ export function buildCli() {
         console.log(`  Removed from ${r.agent}: ${r.path}`);
       }
     }));
+
+  // ── namespaces and source extensions ────────────────────────────────────
 
   registerHnCommands({
     program,
