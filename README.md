@@ -142,6 +142,61 @@ HN commands:
 | `ft hn md` | Export HN stories as markdown |
 | `ft hn path` | Print the HN data directory |
 
+### Reddit saved items
+
+Use the `reddit` namespace to sync and query your Reddit saved posts/comments locally:
+
+```bash
+# Sync from your Firefox Reddit session (auto-detect tries standard Firefox roots first)
+ft reddit sync
+
+# If auto-detect picks the wrong Firefox profile, point to it explicitly
+ft reddit sync --firefox-profile-dir ~/.config/mozilla/firefox/i1ucz7y0.default-release
+
+# Or sync with an explicit cookie header
+ft reddit sync --cookie 'token_v2=...; reddit_session=...; loid=...'
+
+# Check local Reddit sync state
+ft reddit status
+
+# Search and explore your synced Reddit data
+ft reddit search "distributed systems"
+ft reddit list --limit 10
+ft reddit stats
+ft reddit classify
+ft reddit categories
+ft reddit domains
+ft reddit md
+ft reddit path
+```
+
+Reddit auth and storage notes:
+
+- `ft reddit sync` fetches saved items from `https://old.reddit.com/user/me/saved/.json` and follows Reddit's redirect to `/user/<username>/saved/.json` automatically.
+- By default, `ft reddit sync` reads cookies from Firefox. Auto-detect now checks the standard Firefox roots on Linux/macOS/Windows and prefers install-default/default-release profiles when available.
+- If auto-detect still misses the right profile, pass `--firefox-profile-dir <path>` explicitly. On this machine, the practical Linux path is typically under `~/.config/mozilla/firefox/...`.
+- Firefox cookie extraction looks for `token_v2`, `reddit_session`, `loid`, `session_tracker`, `csv`, and `over18`.
+- The important auth nuance is that Reddit often needs `reddit_session` in addition to `token_v2`; a bare `token_v2` may be insufficient.
+- `--cookie` accepts either a full cookie header or a raw `token_v2` value as shorthand, but the full cookie header is the safest choice.
+- `ft reddit status` shows the Reddit data dir, cache/index/meta files, last sync if known, saved item counts if known, and the expected auth flow.
+- Reddit data defaults to `FT_DATA_DIR/reddit`.
+- Override just the Reddit location with `FT_REDDIT_DATA_DIR`, or with the legacy standalone override `FREDDIT_DATA_DIR`.
+
+Reddit commands:
+
+| Command | Description |
+|---------|-------------|
+| `ft reddit sync` | Sync Reddit saved posts/comments from Firefox or an explicit cookie header |
+| `ft reddit status` | Show Reddit sync status, files, counts, and auth expectations |
+| `ft reddit search <query>` | Full-text search Reddit saved items |
+| `ft reddit list` | List saved items with optional filters |
+| `ft reddit stats` | Show Reddit hosts, subreddits, score averages, and date range |
+| `ft reddit classify` | Classify saved items by category and domain using LLM |
+| `ft reddit categories` | Show Reddit category distribution |
+| `ft reddit domains` | Show Reddit domain distribution |
+| `ft reddit md` | Export Reddit saved items as markdown notes |
+| `ft reddit path` | Print the Reddit data directory |
+
 ### GitHub Stars
 
 Use the `gh-stars` namespace to sync and query your GitHub stars locally:
@@ -238,6 +293,11 @@ All data is stored locally at `~/.ft-bookmarks/`:
     stars.db              # SQLite search index for starred repos
     stars-meta.json       # last sync metadata
     md/                   # markdown export for ft gh-stars md
+  reddit/                 # Reddit saved items data (ft reddit ...)
+    saved-items.jsonl     # raw Reddit saved items cache
+    saved-items.db        # SQLite index for Reddit saved items
+    saved-items-meta.json # last Reddit sync metadata
+    md/                   # markdown export for ft reddit md
 ```
 
 Override the location with `FT_DATA_DIR`:
@@ -260,6 +320,14 @@ Stars data defaults to `FT_DATA_DIR/stars`. Override just the Stars location wit
 export FT_STARS_DATA_DIR=/path/to/stars-data
 # legacy name still supported
 export FSTAR_DATA_DIR=/path/to/stars-data
+```
+
+Reddit data defaults to `FT_DATA_DIR/reddit`. Override just the Reddit location with `FT_REDDIT_DATA_DIR`, or with the legacy `FREDDIT_DATA_DIR` override:
+
+```bash
+export FT_REDDIT_DATA_DIR=/path/to/reddit-data
+# legacy name still supported
+export FREDDIT_DATA_DIR=/path/to/reddit-data
 ```
 
 To remove all data: `rm -rf ~/.ft-bookmarks`

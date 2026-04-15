@@ -46,6 +46,17 @@ import { exportHnMd } from './hn-md-export.js';
 import { hnDataDir, storiesIndexPath } from './hn-paths.js';
 import { classifyHnCategoriesWithLlm, classifyHnDomainsWithLlm } from './hn-classify-llm.js';
 import { getHnStatusView, formatHnStatus } from './hn-status.js';
+import { syncReddit } from './reddit-sync.js';
+import {
+  getRedditStats,
+  searchRedditSavedItems,
+  listRedditSavedItems,
+  getRedditCategoryCounts,
+  getRedditDomainCounts,
+} from './reddit-db.js';
+import { classifyRedditCategoriesWithLlm, classifyRedditDomainsWithLlm } from './reddit-classify-llm.js';
+import { exportRedditMd } from './reddit-md-export.js';
+import { redditDataDir, redditSavedItemsCachePath, redditSavedItemsIndexPath, redditSavedItemsMetaPath, redditMdDir } from './reddit-paths.js';
 import { syncStars } from './stars-sync.js';
 import { fetchStarsReadmes } from './stars-fetch-readmes.js';
 import { classifyStarsCategoriesWithLlm, classifyStarsDomainsWithLlm } from './stars-classify-llm.js';
@@ -539,6 +550,20 @@ function requireStarsData(): boolean {
   return true;
 }
 
+function requireRedditData(): boolean {
+  if (!fs.existsSync(redditSavedItemsIndexPath()) && !fs.existsSync(redditSavedItemsCachePath())) {
+    console.log(`
+  No Reddit saved items synced yet.
+
+  Run:
+    ft reddit sync
+`);
+    return false;
+  }
+
+  return true;
+}
+
 function printStarsDistribution(counts: Record<string, number>): void {
   printDistribution(counts);
 }
@@ -561,6 +586,14 @@ function summarizeTopics(value: string | null | undefined, limit = 5): string {
 function readStarsMeta(): Record<string, any> | null {
   try {
     return JSON.parse(fs.readFileSync(starsMetaPath(), 'utf8')) as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+
+function readRedditMeta(): Record<string, any> | null {
+  try {
+    return JSON.parse(fs.readFileSync(redditSavedItemsMetaPath(), 'utf8')) as Record<string, any>;
   } catch {
     return null;
   }
@@ -1785,6 +1818,210 @@ Auth:
     .description('Print the Hacker News data directory path')
     .action(() => {
       console.log(hnDataDir());
+    });
+
+  // ── reddit ───────────────────────────────────────────────────────────────
+
+  const reddit = program
+    .command('reddit')
+    .description('Sync and explore Reddit saved items locally');
+
+  reddit
+    .command('sync')
+    .description('Sync Reddit saved posts and comments from Firefox into your local database')
+    .option('--cookie <value>', 'Full Reddit cookie header, or a raw token_v2 value as shorthand')
+    .option('--firefox-profile-dir <path>', 'Firefox profile directory')
+    .option('--limit <n>', 'Max pages to fetch', (v: string) => Number(v))
+    .addHelpText('after', `
+
+Auth:
+  By default, ft reads your Reddit session from Firefox cookies.
+  Auto-detect usually works, but if it picks the wrong profile use:
+    ft reddit sync --firefox-profile-dir ~/.config/mozilla/firefox/<profile>
+
+  Or pass cookies explicitly:
+    ft reddit sync --cookie 'token_v2=...; reddit_session=...; loid=...'
+
+  Note: a bare token_v2 can be enough for some accounts, but Reddit often
+  also requires reddit_session. Passing the full cookie header is safest.
+`)
+    .action(safe(async (options) => {
+      const result = await syncReddit({
+        cookie: options.cookie,
+        firefoxProfileDir: options.firefoxProfileDir,
+        limit: options.limit,
+        onProgress: (msg) => process.stderr.write(`  ${msg}\n`),
+      });
+      console.log('');
+      console.log(`  Saved items: ${result.savedCount}`);
+      console.log(`  Indexed:     ${result.indexed}`);
+      console.log(`  Note:        ${result.note}`);
+      console.log(`  Took:        ${(result.elapsedMs / 1000).toFixed(1)}s`);
+    }));
+
+  reddit
+    .command('status')
+    .description('Show Reddit sync status and data location')
+    .action(safe(async () => {
+      const hasData = fs.existsSync(redditSavedItemsCachePath()) || fs.existsSync(redditSavedItemsIndexPath());
+      const meta = readRedditMeta();
+      const stats = hasData && fs.existsSync(redditSavedItemsIndexPath()) ? await getRedditStats() : null;
+      const expectedAuth = meta?.authMethod === 'cookie'
+        ? 'expects explicit --cookie (last sync used --cookie)'
+        : 'expects Firefox session by default; use --cookie or --firefox-profile-dir if needed';
+      console.log(`\n  Data:       ${redditDataDir()}`);
+      console.log(`  Cache:      ${fs.existsSync(redditSavedItemsCachePath()) ? redditSavedItemsCachePath() : '(missing)'}`);
+      console.log(`  Index:      ${fs.existsSync(redditSavedItemsIndexPath()) ? redditSavedItemsIndexPath() : '(missing)'}`);
+      console.log(`  Metadata:   ${fs.existsSync(redditSavedItemsMetaPath()) ? redditSavedItemsMetaPath() : '(missing)'}`);
+      console.log(`  Markdown:   ${redditMdDir()}`);
+      console.log(`  Last sync:  ${formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null)}`);
+      if (meta) {
+        console.log(`  Last totals: saved=${formatStarsNumber(Number(meta.totalSavedItems ?? 0))} indexed=${formatStarsNumber(Number(meta.indexed ?? 0))} pages=${formatStarsNumber(Number(meta.maxPages ?? 0))}`);
+      }
+      console.log(`  Saved items: ${stats
+        ? `${formatStarsNumber(stats.total)} (${formatStarsNumber(stats.classified)} classified)`
+        : meta
+          ? formatStarsNumber(Number(meta.totalSavedItems ?? 0))
+          : '0'}`);
+      console.log(`  Auth:       ${expectedAuth}`);
+      if (meta?.firefoxProfileDir) console.log(`  Profile:    ${meta.firefoxProfileDir}`);
+    }));
+
+  reddit
+    .command('stats')
+    .description('Show Reddit saved-item stats')
+    .action(safe(async () => {
+      if (!requireRedditData()) return;
+      const stats = await getRedditStats();
+      console.log(`\n  Total: ${stats.total}  Classified: ${stats.classified}  Avg score: ${stats.avgScore}`);
+      console.log(`  Range: ${stats.oldest?.slice(0, 10) ?? '?'} → ${stats.newest?.slice(0, 10) ?? '?'}`);
+      console.log('\n  Top hosts:');
+      for (const host of stats.topHosts) console.log(`    ${host.host.padEnd(35)} ${host.count}`);
+      console.log('\n  Top subreddits:');
+      for (const subreddit of stats.topSubreddits) console.log(`    ${subreddit.subreddit.padEnd(25)} ${subreddit.count}`);
+    }));
+
+  reddit
+    .command('search <query...>')
+    .description('Full-text search Reddit saved items')
+    .option('--limit <n>', 'Max results', (v: string) => Number(v), 25)
+    .action(safe(async (parts: string[], options) => {
+      if (!requireRedditData()) return;
+      const results = await searchRedditSavedItems(parts.join(' '), options.limit);
+      console.log(`\n  ${results.length} results\n`);
+      for (const result of results) {
+        const title = result.title || '(untitled)';
+        console.log(`  ↑${result.score} ${title}`);
+        console.log(`    ${result.url || result.permalink}  [${result.subreddit ?? 'no-subreddit'}] ${result.author ?? ''}`);
+        if (result.primary_category || result.primary_domain) {
+          console.log(`    ${result.primary_category ?? '—'} · ${result.primary_domain ?? '—'}`);
+        }
+        if (result.snippet) console.log(`    ${result.snippet}`);
+        console.log('');
+      }
+    }));
+
+  reddit
+    .command('list')
+    .description('List Reddit saved items')
+    .option('--host <h>', 'Filter by host')
+    .option('--subreddit <s>', 'Filter by subreddit')
+    .option('--category <c>', 'Filter by primary category')
+    .option('--domain <d>', 'Filter by primary domain')
+    .option('--limit <n>', 'Max results', (v: string) => Number(v), 50)
+    .action(safe(async (options) => {
+      if (!requireRedditData()) return;
+      const items = await listRedditSavedItems(options);
+      console.log(`\n  ${items.length} saved items\n`);
+      for (const item of items) {
+        const title = item.title || item.permalink || item.id;
+        console.log(`  ↑${item.score} ${title}  [${item.subreddit ?? 'no-subreddit'}]`);
+        console.log(`    ${item.url || item.permalink}`);
+        if (item.primary_category || item.primary_domain) {
+          console.log(`    ${item.primary_category ?? '—'} · ${item.primary_domain ?? '—'}`);
+        }
+        console.log('');
+      }
+    }));
+
+  reddit
+    .command('classify')
+    .description('Classify Reddit saved items by category and domain using LLM (requires claude or codex CLI)')
+    .option('--limit <n>', 'Only classify N saved items', (v: string) => Number(v))
+    .option('--all', 'Re-classify everything', false)
+    .action(safe(async (options) => {
+      if (!requireRedditData()) return;
+      const engine = await resolveEngine();
+      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
+
+      const catStart = Date.now();
+      process.stderr.write('Classifying Reddit categories with LLM (batches of 30)...\n');
+      const catResult = await classifyRedditCategoriesWithLlm({
+        engine,
+        all: options.all ?? false,
+        limit,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - catStart) / 1000);
+          process.stderr.write(`  Categories: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
+        },
+      });
+      console.log(`\nEngine: ${catResult.engine}`);
+      console.log(`Categories: ${catResult.classified}/${catResult.total} classified${catResult.failed ? ` (${catResult.failed} failed)` : ''}`);
+
+      const domStart = Date.now();
+      process.stderr.write('\nClassifying Reddit domains with LLM (batches of 30)...\n');
+      const domResult = await classifyRedditDomainsWithLlm({
+        engine,
+        all: options.all ?? false,
+        selectIds: catResult.classifiedIds.length ? catResult.classifiedIds : undefined,
+        limit: catResult.classifiedIds.length ? undefined : limit,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - domStart) / 1000);
+          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
+        },
+      });
+      console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
+    }));
+
+  reddit
+    .command('categories')
+    .description('Show Reddit category distribution')
+    .action(safe(async () => {
+      if (!requireRedditData()) return;
+      printStarsDistribution(await getRedditCategoryCounts());
+    }));
+
+  reddit
+    .command('domains')
+    .description('Show Reddit domain distribution')
+    .action(safe(async () => {
+      if (!requireRedditData()) return;
+      printStarsDistribution(await getRedditDomainCounts());
+    }));
+
+  reddit
+    .command('md')
+    .description('Export Reddit saved items as markdown notes')
+    .option('-o, --output <dir>', 'Output directory')
+    .option('--overwrite', 'Overwrite existing notes', false)
+    .option('--only-classified', 'Only export classified items', false)
+    .action(safe(async (options) => {
+      const result = await exportRedditMd({
+        outputDir: options.output,
+        overwrite: options.overwrite,
+        onlyClassified: options.onlyClassified,
+      });
+      console.log(`\n  Exported ${result.exported} notes (${result.skipped} skipped)`);
+      console.log(`  Output:  ${result.outputDir}`);
+    }));
+
+  reddit
+    .command('path')
+    .description('Print the Reddit data directory path')
+    .action(() => {
+      console.log(redditDataDir());
     });
 
   // ── gh-stars ─────────────────────────────────────────────────────────────
