@@ -1,7 +1,13 @@
 import type { Command, Option } from 'commander';
 
+export interface CliSpinner {
+  update: () => void;
+  stop: () => void;
+}
+
 export interface CliHelpers {
   safe: (fn: (...args: any[]) => Promise<void>) => (...args: any[]) => Promise<void>;
+  createSpinner: (renderLine: () => string) => CliSpinner;
   registerPathCommand: (namespace: Command, description: string, getPath: () => string) => void;
   registerDistributionCommand: (
     namespace: Command,
