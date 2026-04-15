@@ -578,20 +578,7 @@ function printStarsDistribution(counts: Record<string, number>): void {
 }
 
 function printWebDistribution(counts: Record<string, number>): void {
-  const entries = Object.entries(counts);
-  const total = entries.reduce((sum, [, count]) => sum + count, 0);
-  if (total === 0) {
-    console.log('  (no data)');
-    return;
-  }
-
-  const max = Math.max(...entries.map(([, count]) => count));
-  const width = Math.max(...entries.map(([label]) => label.length));
-  for (const [label, count] of entries) {
-    const pct = ((count / total) * 100).toFixed(1).padStart(4);
-    const bar = '█'.repeat(Math.max(1, Math.round((count / max) * 25)));
-    console.log(`  ${label.padEnd(width)}  ${String(count).padStart(4)}  ${pct}%  ${bar}`);
-  }
+  printDistribution(counts);
 }
 
 function readWebMeta(): Record<string, any> | null {
@@ -2276,21 +2263,23 @@ Auth:
       if (item.fetchedText) console.log(`page_excerpt: ${item.fetchedText.slice(0, 240).replace(/\s+/g, ' ')}${item.fetchedText.length > 240 ? '…' : ''}`);
     }));
 
-  web
-    .command('categories')
-    .description('Show browser bookmark category distribution')
-    .action(safe(async () => {
-      if (!requireWebData()) return;
-      printWebDistribution(await getWebCategoryCounts());
-    }));
+  registerDistributionCommand(
+    web,
+    'categories',
+    'Show browser bookmark category distribution',
+    requireWebData,
+    () => getWebCategoryCounts(),
+    printWebDistribution,
+  );
 
-  web
-    .command('domains')
-    .description('Show browser bookmark domain distribution')
-    .action(safe(async () => {
-      if (!requireWebData()) return;
-      printWebDistribution(await getWebDomainCounts());
-    }));
+  registerDistributionCommand(
+    web,
+    'domains',
+    'Show browser bookmark domain distribution',
+    requireWebData,
+    () => getWebDomainCounts(),
+    printWebDistribution,
+  );
 
   web
     .command('sample <category>')
@@ -2511,12 +2500,7 @@ Auth:
       console.log(`\n  Exported ${result.count} bookmarks → ${options.output}`);
     }));
 
-  web
-    .command('path')
-    .description('Print the Web data directory')
-    .action(() => {
-      console.log(webDataDir());
-    });
+  registerPathCommand(web, 'Print the Web data directory', webDataDir);
 
   web
     .command('status')
