@@ -1985,21 +1985,23 @@ Auth:
       console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
     }));
 
-  reddit
-    .command('categories')
-    .description('Show Reddit category distribution')
-    .action(safe(async () => {
-      if (!requireRedditData()) return;
-      printStarsDistribution(await getRedditCategoryCounts());
-    }));
+  registerDistributionCommand(
+    reddit,
+    'categories',
+    'Show Reddit category distribution',
+    requireRedditData,
+    () => getRedditCategoryCounts(),
+    printStarsDistribution,
+  );
 
-  reddit
-    .command('domains')
-    .description('Show Reddit domain distribution')
-    .action(safe(async () => {
-      if (!requireRedditData()) return;
-      printStarsDistribution(await getRedditDomainCounts());
-    }));
+  registerDistributionCommand(
+    reddit,
+    'domains',
+    'Show Reddit domain distribution',
+    requireRedditData,
+    () => getRedditDomainCounts(),
+    printStarsDistribution,
+  );
 
   reddit
     .command('md')
@@ -2017,12 +2019,7 @@ Auth:
       console.log(`  Output:  ${result.outputDir}`);
     }));
 
-  reddit
-    .command('path')
-    .description('Print the Reddit data directory path')
-    .action(() => {
-      console.log(redditDataDir());
-    });
+  registerPathCommand(reddit, 'Print the Reddit data directory path', redditDataDir);
 
   // ── gh-stars ─────────────────────────────────────────────────────────────
 
