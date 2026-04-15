@@ -50,6 +50,32 @@ test('ft wiki: description mentions engine prerequisite', () => {
   assert.ok(desc.includes('claude') && desc.includes('codex'));
 });
 
+test('buildCli registers expected root commands and namespaces on web-on-core', () => {
+  const program = buildCli();
+  const names = new Set(program.commands.map((c: any) => c.name()));
+
+  for (const expected of [
+    'sync',
+    'search',
+    'list',
+    'show',
+    'stats',
+    'status',
+    'path',
+    'md',
+    'wiki',
+    'ask',
+    'lint',
+    'skill',
+    'model',
+    'hn',
+    'gh-stars',
+    'web',
+  ]) {
+    assert.ok(names.has(expected), `expected root command ${expected}; got: ${Array.from(names).sort().join(', ')}`);
+  }
+});
+
 test('compareVersions: equal versions return 0', () => {
   assert.equal(compareVersions('1.2.3', '1.2.3'), 0);
 });
