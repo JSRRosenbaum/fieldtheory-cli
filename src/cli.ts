@@ -465,6 +465,49 @@ function printHnDistribution(counts: Record<string, number>): void {
   }
 }
 
+function registerPathCommand(namespace: Command, description: string, getPath: () => string): void {
+  namespace
+    .command('path')
+    .description(description)
+    .action(() => {
+      console.log(getPath());
+    });
+}
+
+function registerDistributionCommand(
+  namespace: Command,
+  name: 'categories' | 'domains',
+  description: string,
+  requireData: () => boolean,
+  loadCounts: () => Promise<Record<string, number>>,
+  printCounts: (counts: Record<string, number>) => void,
+): void {
+  namespace
+    .command(name)
+    .description(description)
+    .action(safe(async () => {
+      if (!requireData()) return;
+      printCounts(await loadCounts());
+    }));
+}
+
+function printDistribution(counts: Record<string, number>): void {
+  const entries = Object.entries(counts);
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+  if (total === 0) {
+    console.log('  (no data)');
+    return;
+  }
+
+  const max = Math.max(...entries.map(([, count]) => count));
+  const width = Math.max(...entries.map(([label]) => label.length));
+  for (const [label, count] of entries) {
+    const pct = ((count / total) * 100).toFixed(1).padStart(4);
+    const bar = '█'.repeat(Math.max(1, Math.round((count / max) * 25)));
+    console.log(`  ${label.padEnd(width)}  ${String(count).padStart(4)}  ${pct}%  ${bar}`);
+  }
+}
+
 function requireHnData(): boolean {
   if (!fs.existsSync(storiesIndexPath())) {
     console.log(`
@@ -497,20 +540,7 @@ function requireStarsData(): boolean {
 }
 
 function printStarsDistribution(counts: Record<string, number>): void {
-  const entries = Object.entries(counts);
-  const total = entries.reduce((sum, [, count]) => sum + count, 0);
-  if (total === 0) {
-    console.log('  (no data)');
-    return;
-  }
-
-  const max = Math.max(...entries.map(([, count]) => count));
-  const width = Math.max(...entries.map(([label]) => label.length));
-  for (const [label, count] of entries) {
-    const pct = ((count / total) * 100).toFixed(1).padStart(4);
-    const bar = '█'.repeat(Math.max(1, Math.round((count / max) * 25)));
-    console.log(`  ${label.padEnd(width)}  ${String(count).padStart(4)}  ${pct}%  ${bar}`);
-  }
+  printDistribution(counts);
 }
 
 function formatStarsDate(value: string | null | undefined): string {
@@ -1969,21 +1999,23 @@ Auth:
       for (const entry of stats.topTopics) console.log(`    ${entry.topic.padEnd(20)} ${entry.count}`);
     }));
 
-  ghStars
-    .command('categories')
-    .description('Show starred GitHub repo category distribution')
-    .action(safe(async () => {
-      if (!requireStarsData()) return;
-      printStarsDistribution(await getStarsCategoryCounts());
-    }));
+  registerDistributionCommand(
+    ghStars,
+    'categories',
+    'Show starred GitHub repo category distribution',
+    requireStarsData,
+    () => getStarsCategoryCounts(),
+    printStarsDistribution,
+  );
 
-  ghStars
-    .command('domains')
-    .description('Show starred GitHub repo domain distribution')
-    .action(safe(async () => {
-      if (!requireStarsData()) return;
-      printStarsDistribution(await getStarsDomainCounts());
-    }));
+  registerDistributionCommand(
+    ghStars,
+    'domains',
+    'Show starred GitHub repo domain distribution',
+    requireStarsData,
+    () => getStarsDomainCounts(),
+    printStarsDistribution,
+  );
 
   ghStars
     .command('md')
@@ -2001,12 +2033,7 @@ Auth:
       console.log(`  Output:  ${result.outputDir}`);
     }));
 
-  ghStars
-    .command('path')
-    .description('Print the Stars data directory')
-    .action(() => {
-      console.log(starsDataDir());
-    });
+  registerPathCommand(ghStars, 'Print the Stars data directory', starsDataDir);
 
   ghStars
     .command('status')
