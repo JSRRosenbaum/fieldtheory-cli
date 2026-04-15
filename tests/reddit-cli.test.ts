@@ -127,12 +127,12 @@ test('ft reddit status reports paths, sync metadata, and auth expectations when 
     };
 
     await program.parseAsync(['node', 'ft', 'reddit', 'status']);
-    assert.match(output, /Data:\s+.*reddit/i);
-    assert.match(output, /Cache:\s+.*saved-items\.jsonl/i);
-    assert.match(output, /Index:\s+.*saved-items\.db/i);
+    assert.match(output, /Data dir:\s+.*reddit/i);
+    assert.match(output, /Cache file:\s+.*saved-items\.jsonl/i);
+    assert.match(output, /Search index:\s+.*saved-items\.db/i);
     assert.match(output, /Metadata:\s+.*saved-items-meta\.json/i);
     assert.match(output, /Last sync:\s+2026-04-12/i);
-    assert.match(output, /Last totals:\s+saved=1 indexed=1 pages=10/i);
+    assert.match(output, /Last sync totals:\s+saved=1 indexed=1 pages=10/i);
     assert.match(output, /Saved items:\s+1 \(1 classified\)/i);
     assert.match(output, /Auth:\s+expects Firefox session by default/i);
     assert.match(output, /Profile:\s+\/tmp\/firefox-profile/i);

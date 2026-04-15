@@ -71,6 +71,7 @@ import {
 } from './stars-db.js';
 import { exportStarsMd } from './stars-md-export.js';
 import { starsDataDir, starsCachePath, starsIndexPath, starsMetaPath, starsMdDir } from './stars-paths.js';
+import { renderStatusSections } from './status-render.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync as execFileSyncChild } from 'node:child_process';
@@ -1869,22 +1870,35 @@ Auth:
       const expectedAuth = meta?.authMethod === 'cookie'
         ? 'expects explicit --cookie (last sync used --cookie)'
         : 'expects Firefox session by default; use --cookie or --firefox-profile-dir if needed';
-      console.log(`\n  Data:       ${redditDataDir()}`);
-      console.log(`  Cache:      ${fs.existsSync(redditSavedItemsCachePath()) ? redditSavedItemsCachePath() : '(missing)'}`);
-      console.log(`  Index:      ${fs.existsSync(redditSavedItemsIndexPath()) ? redditSavedItemsIndexPath() : '(missing)'}`);
-      console.log(`  Metadata:   ${fs.existsSync(redditSavedItemsMetaPath()) ? redditSavedItemsMetaPath() : '(missing)'}`);
-      console.log(`  Markdown:   ${redditMdDir()}`);
-      console.log(`  Last sync:  ${formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null)}`);
+
+      const lines = [
+        { label: 'Data dir:', value: redditDataDir() },
+        { label: 'Cache file:', value: fs.existsSync(redditSavedItemsCachePath()) ? redditSavedItemsCachePath() : '(missing)' },
+        { label: 'Search index:', value: fs.existsSync(redditSavedItemsIndexPath()) ? redditSavedItemsIndexPath() : '(missing)' },
+        { label: 'Metadata:', value: fs.existsSync(redditSavedItemsMetaPath()) ? redditSavedItemsMetaPath() : '(missing)' },
+        { label: 'Markdown dir:', value: redditMdDir() },
+        { label: 'Last sync:', value: formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null) },
+      ];
+
       if (meta) {
-        console.log(`  Last totals: saved=${formatStarsNumber(Number(meta.totalSavedItems ?? 0))} indexed=${formatStarsNumber(Number(meta.indexed ?? 0))} pages=${formatStarsNumber(Number(meta.maxPages ?? 0))}`);
+        lines.push({
+          label: 'Last sync totals:',
+          value: `saved=${formatStarsNumber(Number(meta.totalSavedItems ?? 0))} indexed=${formatStarsNumber(Number(meta.indexed ?? 0))} pages=${formatStarsNumber(Number(meta.maxPages ?? 0))}`,
+        });
       }
-      console.log(`  Saved items: ${stats
-        ? `${formatStarsNumber(stats.total)} (${formatStarsNumber(stats.classified)} classified)`
-        : meta
-          ? formatStarsNumber(Number(meta.totalSavedItems ?? 0))
-          : '0'}`);
-      console.log(`  Auth:       ${expectedAuth}`);
-      if (meta?.firefoxProfileDir) console.log(`  Profile:    ${meta.firefoxProfileDir}`);
+
+      lines.push({
+        label: 'Saved items:',
+        value: stats
+          ? `${formatStarsNumber(stats.total)} (${formatStarsNumber(stats.classified)} classified)`
+          : meta
+            ? formatStarsNumber(Number(meta.totalSavedItems ?? 0))
+            : '0',
+      });
+      lines.push({ label: 'Auth:', value: expectedAuth });
+      if (meta?.firefoxProfileDir) lines.push({ label: 'Profile:', value: meta.firefoxProfileDir });
+
+      console.log(renderStatusSections([{ lines }]));
     }));
 
   reddit
