@@ -1498,7 +1498,7 @@ export function buildCli() {
   hn
     .command('sync')
     .description('Sync Hacker News favorites and, when auth is available, upvoted stories')
-    .requiredOption('-u, --username <id>', 'Your HN username')
+    .option('-u, --username <id>', 'Your HN username (optional when Firefox HN session can be inferred)')
     .option('--cookie <value>', 'HN user cookie for authenticated upvoted sync (favorites are public)')
     .option('--firefox-profile-dir <path>', 'Firefox profile directory to read the HN cookie from')
     .option('--no-upvoted', 'Skip upvoted stories (best-effort by default)')

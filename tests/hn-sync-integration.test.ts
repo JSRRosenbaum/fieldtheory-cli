@@ -172,6 +172,51 @@ test('syncHn merges favorites and upvoted, preserves prior enrichment, writes ca
   });
 });
 
+test('syncHn infers username from Firefox HN cookie when username is omitted', async () => {
+  await withIsolatedHnDataDir(async () => {
+    const { syncHn } = await import('../src/hn-sync.js');
+    const pageCalls: Array<{ url: string; cookie?: string }> = [];
+
+    const result = await syncHn(
+      {
+        onProgress: () => {},
+      } as any,
+      {
+        fetchPage: async (url, cookie) => {
+          pageCalls.push({ url, cookie });
+          if (url === 'https://news.ycombinator.com/favorites?id=pg') {
+            return hnHtml([101]);
+          }
+          if (url === 'https://news.ycombinator.com/upvoted?id=pg') {
+            assert.equal(cookie, 'pg&cookie-123');
+            return hnHtml([101, 202]);
+          }
+          throw new Error(`unexpected page fetch: ${url}`);
+        },
+        getHnCookie: async () => 'pg&cookie-123',
+        fetchFirebaseItem: async (id) => ({
+          id,
+          type: 'story',
+          url: `https://example.com/story-${id}`,
+          title: `Story ${id}`,
+          by: 'author',
+          score: 1,
+          descendants: 0,
+          time: 1712003000,
+        }),
+      },
+    );
+
+    assert.equal(result.favoritesCount, 1);
+    assert.equal(result.upvotedCount, 2);
+    assert.equal(result.totalStories, 2);
+    assert.deepEqual(pageCalls, [
+      { url: 'https://news.ycombinator.com/favorites?id=pg', cookie: undefined },
+      { url: 'https://news.ycombinator.com/upvoted?id=pg', cookie: 'pg&cookie-123' },
+    ]);
+  });
+});
+
 test('syncHn emits a useful note and skips upvoted when no HN cookie is available', async () => {
   await withIsolatedHnDataDir(async () => {
     const { syncHn } = await import('../src/hn-sync.js');

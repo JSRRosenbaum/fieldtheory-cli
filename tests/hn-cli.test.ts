@@ -86,7 +86,7 @@ test('ft hn classify prints a helpful message when no HN data exists', async () 
   }
 });
 
-test('ft hn sync help explains public favorites and best-effort upvoted auth', async () => {
+test('ft hn sync help explains public favorites, best-effort upvoted auth, and optional username inference', async () => {
   const { buildCli } = await import('../src/cli.js');
   const program = buildCli();
   const hn = program.commands.find((c: any) => c.name() === 'hn');
@@ -99,6 +99,9 @@ test('ft hn sync help explains public favorites and best-effort upvoted auth', a
   assert.match(help, /best-effort/i);
   assert.match(help, /--cookie/);
   assert.match(help, /--firefox-profile-dir/);
+  assert.doesNotMatch(help, /required option '-u, --username <id>'/i);
+  assert.match(help, /Your HN username \(optional when Firefox HN/i);
+  assert.match(help, /session can be inferred\)/i);
 });
 
 test('ft hn status prints a useful summary even before first sync', async () => {

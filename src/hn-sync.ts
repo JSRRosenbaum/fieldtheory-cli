@@ -50,7 +50,7 @@ export interface StoryRecord {
 }
 
 export interface HnSyncOptions {
-  username: string;
+  username?: string;
   cookie?: string;
   firefoxProfileDir?: string;
   skipUpvoted?: boolean;
@@ -213,6 +213,12 @@ async function resolveUpvotedCookie(
   }
 
   return { cookie: null, source: 'none' };
+}
+
+function inferHnUsernameFromCookie(cookie: string | null | undefined): string | null {
+  if (!cookie) return null;
+  const raw = cookie.split('&', 1)[0]?.trim();
+  return raw ? raw : null;
 }
 
 async function httpGet(url: string, cookie?: string): Promise<string> {
@@ -541,14 +547,21 @@ export async function syncHn(opts: HnSyncOptions, deps: HnSyncDependencies = {})
   let favoriteIds: number[] = [];
   let upvotedIds: number[] = [];
 
+  const resolved = !opts.skipUpvoted || !opts.username
+    ? await resolveUpvotedCookie(opts, resolveHnCookie)
+    : { cookie: null, source: 'none' as const };
+  const username = opts.username ?? inferHnUsernameFromCookie(resolved.cookie);
+  if (!username) {
+    throw new Error('HN username is required. Pass --username, --cookie, or use a Firefox profile with an active HN session.');
+  }
+
   if (!opts.skipFavorites) {
     opts.onProgress?.('Scraping favorites (public)...');
-    favoriteIds = await scrapeAllPages(`${HN_BASE}/favorites?id=${opts.username}`, fetchPage, sleep);
+    favoriteIds = await scrapeAllPages(`${HN_BASE}/favorites?id=${username}`, fetchPage, sleep);
     opts.onProgress?.(`  Found ${favoriteIds.length} favorites`);
   }
 
   if (!opts.skipUpvoted) {
-    const resolved = await resolveUpvotedCookie(opts, resolveHnCookie);
     if (resolved.cookie) {
       const sourceLabel = resolved.source === 'provided'
         ? 'provided cookie'
@@ -556,7 +569,7 @@ export async function syncHn(opts: HnSyncOptions, deps: HnSyncDependencies = {})
           ? `Firefox cookie (${opts.firefoxProfileDir})`
           : 'Firefox cookie';
       opts.onProgress?.(`Scraping upvoted (${sourceLabel})...`);
-      upvotedIds = await scrapeAllPages(`${HN_BASE}/upvoted?id=${opts.username}`, fetchPage, sleep, resolved.cookie);
+      upvotedIds = await scrapeAllPages(`${HN_BASE}/upvoted?id=${username}`, fetchPage, sleep, resolved.cookie);
       opts.onProgress?.(`  Found ${upvotedIds.length} upvoted stories`);
     } else {
       const firefoxHint = opts.firefoxProfileDir
