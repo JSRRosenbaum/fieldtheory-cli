@@ -67,7 +67,6 @@ On first run, `ft sync` extracts your X session from Chrome and downloads your b
 | `ft classify` | Classify by category and domain using LLM |
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
-| `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
 | `ft model` | View or change the default LLM engine |
 
 ### Knowledge base
@@ -109,9 +108,6 @@ ft hn sync
 # Or pass your HN username explicitly
 ft hn sync --username <user>
 
-# Show HN sync status and data paths
-ft hn status
-
 # Search and explore your synced HN data
 ft hn search "sqlite wasm"
 ft hn list
@@ -128,17 +124,27 @@ Auth behavior:
 - `ft hn sync` always syncs favorites. HN favorites are public, so no cookie is required for that part.
 - If Firefox has an active HN session, the CLI infers your HN username from the HN `user` cookie and also uses that cookie for best-effort upvoted sync.
 - `--username <user>` remains available as an explicit override.
+<<<<<<< HEAD
 - If Firefox uses a non-default profile, pass `--firefox-profile-dir <path>` so HN cookie lookup matches the rest of the app's browser-driven UX.
+||||||| parent of 0093713 (docs: refresh hn sync guidance)
+- `ft hn sync --username <user>` always syncs favorites. HN favorites are public, so no cookie is required for that part.
+- Upvoted stories require authentication. The CLI looks for the HN `user` cookie in Firefox first.
+=======
+>>>>>>> 0093713 (docs: refresh hn sync guidance)
 - If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
 - If no cookie is available, sync still succeeds but skips upvoted stories.
-- `ft hn status` shows the current HN data dir, cache/index presence, story counts, last sync time, and the favorites-vs-upvoted auth caveat.
 
 HN commands:
 
 | Command | Description |
 |---------|-------------|
 | `ft hn sync [--username <user>]` | Sync HN favorites and, when authenticated, upvoted stories |
+<<<<<<< HEAD
 | `ft hn status` | Show HN sync status, data files, counts, and auth caveats |
+||||||| parent of 0093713 (docs: refresh hn sync guidance)
+| `ft hn sync --username <user>` | Sync HN favorites and, when authenticated, upvoted stories |
+=======
+>>>>>>> 0093713 (docs: refresh hn sync guidance)
 | `ft hn search <query>` | Full-text search synced HN stories |
 | `ft hn list` | List synced HN stories |
 | `ft hn stats` | Show HN story, author, host, and scoring stats |
@@ -147,6 +153,54 @@ HN commands:
 | `ft hn domains` | Show HN domain distribution |
 | `ft hn md` | Export HN stories as markdown |
 | `ft hn path` | Print the HN data directory |
+
+### GitHub Stars
+
+Use the `gh-stars` namespace to sync and query your GitHub stars locally:
+
+```bash
+# Sync your starred repos (requires `gh auth`)
+ft gh-stars sync
+
+# Enrich with README text and language data
+ft gh-stars fetch-readmes
+
+# Search and explore
+ft gh-stars search "terminal ui"
+ft gh-stars list
+ft gh-stars show owner/repo
+ft gh-stars stats
+ft gh-stars classify
+ft gh-stars categories
+ft gh-stars domains
+ft gh-stars md
+ft gh-stars path
+ft gh-stars status
+```
+
+Stars requirements and behavior:
+
+- `gh` must be installed and authenticated (`gh auth status`). `ft gh-stars status` reports whether `gh` is authenticated, unauthenticated, or missing.
+- `ft gh-stars sync` uses `gh api user/starred --paginate` to mirror your current GitHub stars into a local cache (`stars.jsonl`) and search index (`stars.db`).
+- `ft gh-stars fetch-readmes` uses `gh api` to fetch each repo README plus GitHub language data.
+- `ft gh-stars classify` uses the same local LLM CLI flow as bookmarks/HN classification (`claude` or `codex`).
+
+Stars commands:
+
+| Command | Description |
+|---------|-------------|
+| `ft gh-stars sync` | Sync your GitHub stars into the local Stars cache and index |
+| `ft gh-stars fetch-readmes` | Fetch README text and language data for synced stars |
+| `ft gh-stars classify` | Classify starred repos by category and domain |
+| `ft gh-stars search <query>` | Full-text search starred repos |
+| `ft gh-stars list` | List starred repos with filters |
+| `ft gh-stars show <repo>` | Show one starred repo in detail |
+| `ft gh-stars stats` | Show aggregate repo, language, topic, and classification stats |
+| `ft gh-stars categories` | Show Stars category distribution |
+| `ft gh-stars domains` | Show Stars domain distribution |
+| `ft gh-stars md` | Export starred repos as markdown notes |
+| `ft gh-stars path` | Print the Stars data directory |
+| `ft gh-stars status` | Show Stars data, cache/index paths, sync totals, and `gh` auth state |
 
 ## Agent integration
 
@@ -191,6 +245,11 @@ All data is stored locally at `~/.ft-bookmarks/`:
     stories.jsonl         # raw HN story cache
     stories.db            # SQLite index for HN stories
     md/                   # markdown export for ft hn md
+  stars/                  # GitHub Stars data (ft gh-stars ...)
+    stars.jsonl           # raw GitHub stars cache file
+    stars.db              # SQLite search index for starred repos
+    stars-meta.json       # last sync metadata
+    md/                   # markdown export for ft gh-stars md
 ```
 
 Override the location with `FT_DATA_DIR`:
@@ -205,6 +264,14 @@ HN data defaults to `FT_DATA_DIR/hn`. Override just the HN location with `FT_HN_
 export FT_HN_DATA_DIR=/path/to/hn-data
 # legacy name still supported
 export FHN_DATA_DIR=/path/to/hn-data
+```
+
+Stars data defaults to `FT_DATA_DIR/stars`. Override just the Stars location with `FT_STARS_DATA_DIR`, or with the legacy `FSTAR_DATA_DIR` override:
+
+```bash
+export FT_STARS_DATA_DIR=/path/to/stars-data
+# legacy name still supported
+export FSTAR_DATA_DIR=/path/to/stars-data
 ```
 
 To remove all data: `rm -rf ~/.ft-bookmarks`
@@ -240,8 +307,6 @@ Session sync extracts cookies from your browser's local database. Use `ft sync -
 **Chrome session sync** reads cookies from Chrome's local database, uses them for the sync request, and discards them. Cookies are never stored separately.
 
 **OAuth tokens** are stored with `chmod 600` (owner-only). Treat `~/.ft-bookmarks/oauth-token.json` like a password.
-
-**HN sync auth differs from X sync.** HN favorites are public, but upvoted stories need the HN `user` cookie. Field Theory tries Firefox first, supports `--cookie` and `--firefox-profile-dir`, and never stores that cookie separately.
 
 **The default sync uses X's internal GraphQL API**, the same API that x.com uses in your browser. For the official v2 API, use `ft auth` + `ft sync --api`.
 
