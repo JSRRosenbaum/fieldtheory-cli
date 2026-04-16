@@ -124,7 +124,13 @@ Auth behavior:
 - `ft hn sync` always syncs favorites. HN favorites are public, so no cookie is required for that part.
 - If Firefox has an active HN session, the CLI infers your HN username from the HN `user` cookie and also uses that cookie for best-effort upvoted sync.
 - `--username <user>` remains available as an explicit override.
+<<<<<<< HEAD
 - If Firefox uses a non-default profile, pass `--firefox-profile-dir <path>` so HN cookie lookup matches the rest of the app's browser-driven UX.
+||||||| parent of 4498b85 (docs: refresh hn sync guidance)
+- `ft hn sync --username <user>` always syncs favorites. HN favorites are public, so no cookie is required for that part.
+- Upvoted stories require authentication. The CLI looks for the HN `user` cookie in Firefox first.
+=======
+>>>>>>> 4498b85 (docs: refresh hn sync guidance)
 - If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
 - If no cookie is available, sync still succeeds but skips upvoted stories.
 
