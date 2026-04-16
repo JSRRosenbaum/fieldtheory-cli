@@ -126,11 +126,11 @@ Auth behavior:
 - `--username <user>` remains available as an explicit override.
 <<<<<<< HEAD
 - If Firefox uses a non-default profile, pass `--firefox-profile-dir <path>` so HN cookie lookup matches the rest of the app's browser-driven UX.
-||||||| parent of 0093713 (docs: refresh hn sync guidance)
+||||||| parent of 20c6e38 (docs: refresh hn sync guidance)
 - `ft hn sync --username <user>` always syncs favorites. HN favorites are public, so no cookie is required for that part.
 - Upvoted stories require authentication. The CLI looks for the HN `user` cookie in Firefox first.
 =======
->>>>>>> 0093713 (docs: refresh hn sync guidance)
+>>>>>>> 20c6e38 (docs: refresh hn sync guidance)
 - If Firefox is not available or does not have a logged-in HN session, pass the cookie explicitly with `--cookie`.
 - If no cookie is available, sync still succeeds but skips upvoted stories.
 
@@ -141,10 +141,10 @@ HN commands:
 | `ft hn sync [--username <user>]` | Sync HN favorites and, when authenticated, upvoted stories |
 <<<<<<< HEAD
 | `ft hn status` | Show HN sync status, data files, counts, and auth caveats |
-||||||| parent of 0093713 (docs: refresh hn sync guidance)
+||||||| parent of 20c6e38 (docs: refresh hn sync guidance)
 | `ft hn sync --username <user>` | Sync HN favorites and, when authenticated, upvoted stories |
 =======
->>>>>>> 0093713 (docs: refresh hn sync guidance)
+>>>>>>> 20c6e38 (docs: refresh hn sync guidance)
 | `ft hn search <query>` | Full-text search synced HN stories |
 | `ft hn list` | List synced HN stories |
 | `ft hn stats` | Show HN story, author, host, and scoring stats |
@@ -202,6 +202,72 @@ Stars commands:
 | `ft gh-stars path` | Print the Stars data directory |
 | `ft gh-stars status` | Show Stars data, cache/index paths, sync totals, and `gh` auth state |
 
+### Browser bookmarks (`ft web`)
+
+Use the `web` namespace to mirror local browser bookmarks into a separate Web cache and search index:
+
+```bash
+# Sync Chrome-family + Firefox bookmarks into the Web namespace
+ft web sync
+
+# Search and explore
+ft web search "distributed systems"
+ft web list --limit 20
+ft web show <id>
+ft web stats
+ft web categories
+ft web domains
+ft web classify
+ft web md
+ft web path
+ft web status
+```
+
+Advanced workflow:
+
+```bash
+# Fetch page text for synced bookmarks (requires lightpanda on PATH)
+ft web fetch-pages --limit 10
+
+# Try Wayback recovery for bookmarks whose live fetch failed
+ft web fetch-wayback --limit 10
+
+# Mark low-value bookmarks, inspect cleanup suggestions, export reorganized HTML
+ft web prune
+ft web simplify
+ft web export --output /tmp/bookmarks-reorganized.html
+```
+
+Web requirements and behavior:
+
+- `ft web sync` reads local Chrome-family `Bookmarks` JSON plus Firefox `places.sqlite`, deduplicates by canonical URL, and writes a separate cache (`bookmarks.jsonl`) and search index (`bookmarks.db`) under `FT_DATA_DIR/web`.
+- `ft web classify` and `ft web classify-domains` reuse the same local LLM CLI flow as bookmarks/HN/Stars (`claude` or `codex`).
+- `ft web fetch-pages` and `ft web fetch-wayback` require the `lightpanda` binary as an optional runtime dependency. Install it separately and ensure it is on `PATH`, or point `FT_WEB_LIGHTPANDA_BIN` (legacy `FB_LIGHTPANDA_BIN`) at the binary. `ft web status` reports whether Lightpanda is available.
+- `ft web fetch-wayback` is best-effort: it only recovers bookmarks when the Wayback Machine has a usable snapshot.
+
+Web commands:
+
+| Command | Description |
+|---------|-------------|
+| `ft web sync` | Sync browser bookmarks into the local Web cache and index |
+| `ft web search <query>` | Full-text search synced browser bookmarks |
+| `ft web list` | List browser bookmarks with filters |
+| `ft web show <id>` | Show one browser bookmark in detail |
+| `ft web stats` | Show aggregate browser bookmark stats |
+| `ft web categories` | Show Web category distribution |
+| `ft web domains` | Show Web domain distribution |
+| `ft web sample <category>` | Sample browser bookmarks from a category |
+| `ft web classify` | Classify browser bookmarks by category and domain |
+| `ft web classify-domains` | Classify browser bookmarks by subject domain only |
+| `ft web md` | Export browser bookmarks as markdown notes |
+| `ft web fetch-pages` | Fetch bookmark page content with Lightpanda |
+| `ft web fetch-wayback` | Recover failed bookmarks from the Wayback Machine |
+| `ft web prune` | Mark low-value browser bookmarks |
+| `ft web simplify` | Analyze duplicates, dead links, low-value items, and taxonomy ideas |
+| `ft web export` | Export reorganized browser bookmarks as Netscape HTML |
+| `ft web path` | Print the Web data directory |
+| `ft web status` | Show Web data, cache/index paths, sync totals, and Lightpanda availability |
+
 ## Agent integration
 
 Install the `/fieldtheory` skill so your agent automatically searches your bookmarks when relevant:
@@ -250,6 +316,11 @@ All data is stored locally at `~/.ft-bookmarks/`:
     stars.db              # SQLite search index for starred repos
     stars-meta.json       # last sync metadata
     md/                   # markdown export for ft gh-stars md
+  web/                    # Browser bookmark data (ft web ...)
+    bookmarks.jsonl       # raw browser bookmark cache file
+    bookmarks.db          # SQLite search index for browser bookmarks
+    bookmarks-meta.json   # last web sync metadata
+    md/                   # markdown export for ft web md
 ```
 
 Override the location with `FT_DATA_DIR`:
@@ -272,6 +343,14 @@ Stars data defaults to `FT_DATA_DIR/stars`. Override just the Stars location wit
 export FT_STARS_DATA_DIR=/path/to/stars-data
 # legacy name still supported
 export FSTAR_DATA_DIR=/path/to/stars-data
+```
+
+Web data defaults to `FT_DATA_DIR/web`. Override just the Web location with `FT_WEB_DATA_DIR`, or with the legacy `FB_DATA_DIR` override:
+
+```bash
+export FT_WEB_DATA_DIR=/path/to/web-data
+# legacy name still supported
+export FB_DATA_DIR=/path/to/web-data
 ```
 
 To remove all data: `rm -rf ~/.ft-bookmarks`

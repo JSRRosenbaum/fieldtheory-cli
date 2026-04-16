@@ -22,7 +22,7 @@ import {
 } from './bookmarks-db.js';
 import { formatClassificationSummary } from './bookmark-classify.js';
 import { classifyWithLlm, classifyDomainsWithLlm } from './bookmark-classify-llm.js';
-import { resolveEngine, detectAvailableEngines } from './engine.js';
+import { resolveEngine, detectAvailableEngines, hasCommandOnPath } from './engine.js';
 import { loadPreferences, savePreferences } from './preferences.js';
 import { compileMd } from './md.js';
 import { cleanWikiFences } from './md-fence.js';
@@ -60,6 +60,31 @@ import {
 } from './stars-db.js';
 import { exportStarsMd } from './stars-md-export.js';
 import { starsDataDir, starsCachePath, starsIndexPath, starsMetaPath, starsMdDir } from './stars-paths.js';
+import { webDataDir, bookmarksCachePath, bookmarksIndexPath, bookmarksMetaPath, webMdDir } from './web-paths.js';
+import { syncWebBookmarks } from './web-sync.js';
+import {
+  buildWebIndex,
+  searchWebBookmarks,
+  listWebBookmarks,
+  getWebBookmarkById,
+  getWebStats,
+  getWebCategoryCounts,
+  getWebDomainCounts,
+  sampleWebByCategory,
+  countWebBookmarks,
+  pruneLowValueWebBookmarks,
+} from './web-db.js';
+import { classifyWebCategoriesWithLlm, classifyWebDomainsWithLlm } from './web-classify-llm.js';
+import { exportWebMd } from './web-md-export.js';
+import { fetchWebPages } from './web-fetch-pages.js';
+import { fetchWebWayback } from './web-fetch-wayback.js';
+import { analyzeWebBookmarks, formatWebSimplifyReportForTest } from './web-simplify.js';
+import { exportWebHtml } from './web-export-html.js';
+import { registerHnCommands } from './register-hn-commands.js';
+import { registerStarsCommands } from './register-stars-commands.js';
+import { registerWebCommands } from './register-web-commands.js';
+import { registerWikiCommands } from './register-wiki-commands.js';
+import { registerUtilityCommands } from './register-utility-commands.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync as execFileSyncChild } from 'node:child_process';
@@ -539,8 +564,40 @@ function requireStarsData(): boolean {
   return true;
 }
 
+function requireWebData(): boolean {
+  if (!fs.existsSync(bookmarksIndexPath()) && !fs.existsSync(bookmarksCachePath())) {
+    console.log(`
+  No browser bookmarks synced yet.
+
+  Run:
+    ft web sync
+`);
+    return false;
+  }
+
+  return true;
+}
+
 function printStarsDistribution(counts: Record<string, number>): void {
   printDistribution(counts);
+}
+
+function printWebDistribution(counts: Record<string, number>): void {
+  printDistribution(counts);
+}
+
+function readWebMeta(): Record<string, any> | null {
+  try {
+    return JSON.parse(fs.readFileSync(bookmarksMetaPath(), 'utf8')) as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+
+function lightpandaSummary(): string {
+  return hasCommandOnPath(process.env.FT_WEB_LIGHTPANDA_BIN ?? process.env.FB_LIGHTPANDA_BIN ?? 'lightpanda')
+    ? 'installed'
+    : 'optional, not installed';
 }
 
 function formatStarsDate(value: string | null | undefined): string {
@@ -635,7 +692,7 @@ export function buildCli() {
       showWhatsNew();
     });
 
-  // ── sync ────────────────────────────────────────────────────────────────
+  // ── base bookmarks: sync and repair ─────────────────────────────────────
 
   program
     .command('sync')
@@ -985,7 +1042,7 @@ export function buildCli() {
       }
     });
 
-  // ── search ──────────────────────────────────────────────────────────────
+  // ── base bookmarks: search and browse ───────────────────────────────────
 
   program
     .command('search')
@@ -1119,7 +1176,7 @@ export function buildCli() {
       console.log(await renderViz());
     }));
 
-  // ── classify ────────────────────────────────────────────────────────────
+  // ── base bookmarks: classify and inspect ────────────────────────────────
 
   program
     .command('classify')
@@ -1195,67 +1252,10 @@ export function buildCli() {
       console.log(`\nDomains: ${result.classified}/${result.totalUnclassified} classified`);
     }));
 
-  // ── model ───────────────────────────────────────────────────────────────
-
-  program
-    .command('model')
-    .description('View or change the default LLM engine for classification')
-    .argument('[engine]', 'Set default engine directly (e.g. claude, codex)')
-    .action(safe(async (engineArg?: string) => {
-      const available = detectAvailableEngines();
-      const prefs = loadPreferences();
-
-      if (available.length === 0) {
-        console.log('  No LLM engines found on PATH.');
-        console.log('  Install one of:');
-        console.log('    - Claude Code: https://docs.anthropic.com/en/docs/claude-code');
-        console.log('    - Codex CLI:   https://github.com/openai/codex');
-        return;
-      }
-
-      // Direct set: ft model claude
-      if (engineArg) {
-        if (!available.includes(engineArg)) {
-          console.log(`  "${engineArg}" is not available. Found: ${available.join(', ')}`);
-          process.exitCode = 1;
-          return;
-        }
-        savePreferences({ ...prefs, defaultEngine: engineArg });
-        console.log(`  \u2713 Default model set to ${engineArg}`);
-        return;
-      }
-
-      // Interactive picker
-      console.log('  Available engines:\n');
-      for (const name of available) {
-        const marker = name === prefs.defaultEngine ? ' (default)' : '';
-        console.log(`    ${name}${marker}`);
-      }
-      console.log();
-
-      if (!process.stdin.isTTY) {
-        if (prefs.defaultEngine) console.log(`  Current default: ${prefs.defaultEngine}`);
-        console.log('  Set with: ft model <engine>');
-        return;
-      }
-
-      const answer = await promptText('  Select default: ');
-      if (answer.kind === 'interrupt') {
-        throw new PromptCancelledError('Cancelled. No default model saved.', 130);
-      }
-      if (answer.kind === 'close' || !answer.value) {
-        console.log('  No default model saved.');
-        return;
-      }
-
-      if (available.includes(answer.value)) {
-        savePreferences({ ...prefs, defaultEngine: answer.value });
-        console.log(`  \u2713 Default model set to ${answer.value}`);
-      } else {
-        console.log(`  "${answer.value}" is not available. Found: ${available.join(', ')}`);
-        process.exitCode = 1;
-      }
-    }));
+  registerUtilityCommands({
+    program,
+    helpers: { safe, createSpinner, registerPathCommand, registerDistributionCommand },
+  });
 
   // ── categories ──────────────────────────────────────────────────────────
 
@@ -1402,161 +1402,16 @@ export function buildCli() {
       console.log(JSON.stringify(result, null, 2));
     }));
 
-  // ── md ── Export bookmarks as markdown files ────────────────────────────
+  // ── knowledge base ──────────────────────────────────────────────────────
 
-  program
-    .command('md')
-    .description('Export bookmarks as individual markdown files')
-    .option('--force', 'Re-export all bookmarks (overwrite existing files)')
-    .action(safe(async (options) => {
-      if (!requireIndex()) return;
-      let lastLine = '';
-      const spinner = createSpinner(() => lastLine);
-      const result = await exportBookmarks({
-        force: options.force,
-        onProgress: (s) => {
-          lastLine = s;
-          spinner.update();
-        },
-      });
-      spinner.stop();
-      const skippedNote = result.skipped > 0 ? ` (${result.skipped} already existed)` : '';
-      console.log(`Exported ${result.exported}/${result.total} bookmarks${skippedNote}`);
-      console.log(`  ${result.elapsed}s elapsed`);
-      console.log(`\n  Open in your markdown viewer:\n  ${mdDir()}`);
-    }));
+  registerWikiCommands({
+    program,
+    helpers: { safe, createSpinner, registerPathCommand, registerDistributionCommand },
+    engineOption,
+    requireIndex,
+  });
 
-  // ── wiki ── Compile Karpathy-style knowledge base ───────────────────────
-
-  program
-    .command('wiki')
-    .description('Compile Karpathy-style markdown wiki from bookmarks (requires claude or codex CLI on PATH)')
-    .option('--full', 'Recompile all pages (ignore incremental cache)')
-    .option('--clean', 'Strip leftover LLM code fences from existing wiki pages (no compile)')
-    .addOption(engineOption())
-    .action(safe(async (options) => {
-      if (!requireIndex()) return;
-
-      if (options.clean) {
-        const fence = await cleanWikiFences({ backup: true });
-        if (fence.fixed === 0) {
-          console.log(`  ✓ All ${fence.scanned} wiki pages are clean. Nothing to fix.`);
-          return;
-        }
-        console.log(`  ✓ Tidied ${fence.fixed} of ${fence.scanned} wiki pages`);
-        if (fence.backupDir) {
-          console.log(`  Backups: ${fence.backupDir}`);
-        }
-        console.log('  Fixed files:');
-        for (const f of fence.fixedFiles) console.log(`    ${f}`);
-        return;
-      }
-
-      const start = Date.now();
-      const onSigint = () => {
-        console.log('\n  Interrupted. Your data is safe — progress has been saved.');
-        console.log('  Run the same command again to pick up where you left off.\n');
-        process.exit(0);
-      };
-      process.once('SIGINT', onSigint);
-      try {
-        const result = await compileMd({
-          full: options.full,
-          engineOverride: options.engine ? String(options.engine) : undefined,
-          onProgress: (s) => process.stderr.write(s + '\n'),
-        });
-        const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-        const failed = result.pagesFailed > 0 ? ` failed=${result.pagesFailed}` : '';
-        if (result.aborted) {
-          console.log(`Aborted (${elapsed}s) — engine=${result.engine} created=${result.pagesCreated} updated=${result.pagesUpdated}${failed}`);
-          console.log(`\n  Too many consecutive failures. Check that \`${result.engine}\` is authenticated and not rate-limited, then rerun \`ft wiki\`.`);
-          process.exitCode = 1;
-        } else {
-          console.log(`Done (${elapsed}s) — engine=${result.engine} created=${result.pagesCreated} updated=${result.pagesUpdated} skipped=${result.pagesSkipped}${failed} total=${result.totalPages}`);
-          if (result.pagesFailed > 0) {
-            console.log(`\n  ${result.pagesFailed} page(s) failed — re-run ft wiki to retry them.`);
-          }
-        }
-        console.log(`\n  Open in your markdown viewer:\n  ${mdDir()}`);
-      } finally {
-        process.removeListener('SIGINT', onSigint);
-      }
-    }));
-
-  // ── ask ── Q&A against the knowledge base ───────────────────────────────
-
-  program
-    .command('ask')
-    .description('Ask a question against the markdown knowledge base')
-    .argument('<question>', 'The question to answer')
-    .option('--save', 'Save the answer as a concept page')
-    .option('--json', 'Output JSON instead of text')
-    .action(safe(async (question, options) => {
-      if (!requireIndex()) return;
-      let lastLine = '';
-      const spinner = createSpinner(() => lastLine);
-      const result = await askMd(question, {
-        save: options.save,
-        onProgress: (s) => {
-          lastLine = s;
-          spinner.update();
-        },
-      });
-      spinner.stop();
-
-      if (options.json) {
-        console.log(JSON.stringify(result, null, 2));
-      } else {
-        console.log(`\n${result.answer}`);
-        if (result.pagesRead.length > 0) {
-          console.log(`\nSources: ${result.pagesRead.join(', ')}`);
-        }
-        if (result.wikiUpdates.length > 0) {
-          console.log('\nSuggested updates:');
-          for (const u of result.wikiUpdates) console.log(`  - ${u}`);
-        }
-        if (result.savedAs) {
-          console.log(`\nSaved to: ${result.savedAs}`);
-        }
-      }
-    }));
-
-  // ── lint ── Health-check the markdown wiki ──────────────────────────────
-
-  program
-    .command('lint')
-    .description('Health-check the markdown knowledge base')
-    .option('--fix', 'Auto-fix fixable issues with targeted recompile')
-    .option('--json', 'Output JSON instead of text')
-    .action(safe(async (options) => {
-      if (!requireIndex()) return;
-      const result = await lintMd();
-
-      if (options.fix && result.issues.some((i) => i.fixable)) {
-        console.log('Fixing issues...');
-        const fixed = await fixLintIssues(result.issues);
-        console.log(`Fixed ${fixed} pages.`);
-        return;
-      }
-
-      if (options.json) {
-        console.log(JSON.stringify(result, null, 2));
-        return;
-      }
-
-      console.log(`Pages: ${result.stats.totalPages}  Links: ${result.stats.totalLinks}  Health: ${result.stats.healthScore}%`);
-      if (result.issues.length === 0) {
-        console.log('No issues found.');
-      } else {
-        for (const issue of result.issues) {
-          const page = issue.page ? ` ${issue.page}` : '';
-          const fix = issue.fixable ? ' (fixable)' : '';
-          console.log(`  [${issue.type}]${page}: ${issue.detail}${fix}`);
-        }
-      }
-    }));
-
-  // ── skill ──────────────────────────────────────────────────────────────
+  // ── agent utility ───────────────────────────────────────────────────────
 
   const skill = program
     .command('skill')
@@ -1605,460 +1460,38 @@ export function buildCli() {
       }
     }));
 
-  // ── hn ───────────────────────────────────────────────────────────────────
+  // ── namespaces and source extensions ────────────────────────────────────
 
-  const hn = program
-    .command('hn')
-    .description('Hacker News commands');
+  registerHnCommands({
+    program,
+    helpers: { safe, createSpinner, registerPathCommand, registerDistributionCommand },
+    requireHnData,
+    printHnDistribution,
+  });
 
-  hn
-    .command('sync')
-    .description('Sync Hacker News favorites and, when auth is available, upvoted stories')
-    .option('-u, --username <id>', 'Your HN username (optional when Firefox HN session can be inferred)')
-    .option('--cookie <value>', 'HN user cookie for authenticated upvoted sync (favorites are public)')
-    .option('--firefox-profile-dir <path>', 'Firefox profile directory to read the HN cookie from')
-    .option('--no-upvoted', 'Skip upvoted stories (best-effort by default)')
-    .option('--no-favorites', 'Skip favorites (favorites are public)')
-    .addHelpText('after', `
-
-Auth:
-  Favorites are public and always sync without a cookie.
-  Upvoted stories are best-effort: ft first checks Firefox for the HN user cookie,
-  or you can pass it directly with --cookie.
-  If Firefox uses a non-default profile, pass --firefox-profile-dir.
-  If no cookie is available, sync still succeeds and skips upvoted stories.
-`)
-    .action(safe(async (options) => {
-      const result = await syncHn({
-        username: options.username,
-        cookie: options.cookie,
-        firefoxProfileDir: options.firefoxProfileDir,
-        skipUpvoted: options.upvoted === false,
-        skipFavorites: options.favorites === false,
-        onProgress: (msg) => process.stderr.write(`  ${msg}\n`),
-      });
-
-      console.log('');
-      console.log(`  Favorites:  ${result.favoritesCount}`);
-      console.log(`  Upvoted:    ${result.upvotedCount}`);
-      console.log(`  Total:      ${result.totalStories} unique stories`);
-      console.log(`  Enriched:   ${result.enriched} (${result.failed} failed)`);
-      console.log(`  Took:       ${(result.elapsedMs / 1000).toFixed(1)}s`);
-    }));
-
-  hn
-    .command('status')
-    .description('Show Hacker News sync status and data location')
-    .action(safe(async () => {
-      const view = await getHnStatusView();
-      console.log(formatHnStatus(view));
-    }));
-
-  hn
-    .command('stats')
-    .description('Show Hacker News story stats')
-    .action(safe(async () => {
-      if (!requireHnData()) return;
-      const stats = await getHnStats();
-      console.log(`\n  Total: ${stats.total}  Classified: ${stats.classified}  Avg score: ${stats.avgScore}`);
-      console.log(`  Range: ${stats.oldest?.slice(0, 10) ?? '?'} → ${stats.newest?.slice(0, 10) ?? '?'}`);
-      console.log('\n  Top hosts:');
-      for (const host of stats.topHosts) console.log(`    ${host.host.padEnd(35)} ${host.count}`);
-      console.log('\n  Top submitters you upvoted:');
-      for (const author of stats.topAuthors) console.log(`    ${author.author.padEnd(25)} ${author.count}`);
-    }));
-
-  hn
-    .command('search <query...>')
-    .description('Full-text search Hacker News stories')
-    .option('--limit <n>', 'Max results', (v: string) => Number(v), 25)
-    .action(safe(async (parts: string[], options) => {
-      if (!requireHnData()) return;
-      const results = await searchHnStories(parts.join(' '), options.limit);
-      console.log(`\n  ${results.length} results\n`);
-      for (const result of results) {
-        console.log(`  ▲${result.score} ${result.title}`);
-        console.log(`    ${result.url || result.hn_url}  [${result.host}] ${result.author ?? ''}`);
-        if (result.primary_category || result.primary_domain) {
-          console.log(`    ${result.primary_category ?? '—'} · ${result.primary_domain ?? '—'}`);
-        }
-        if (result.snip) console.log(`    ${result.snip}`);
-        console.log('');
-      }
-    }));
-
-  hn
-    .command('list')
-    .description('List Hacker News stories')
-    .option('--host <h>', 'Filter by host')
-    .option('--category <c>', 'Filter by primary category')
-    .option('--domain <d>', 'Filter by primary domain')
-    .option('--limit <n>', 'Max results', (v: string) => Number(v), 50)
-    .action(safe(async (options) => {
-      if (!requireHnData()) return;
-      const items = await listHnStories(options);
-      console.log(`\n  ${items.length} stories\n`);
-      for (const item of items) {
-        console.log(`  ▲${item.score} ${item.title}  [${item.host}]`);
-        console.log(`    ${item.url || item.hn_url}`);
-        if (item.primary_category || item.primary_domain) {
-          console.log(`    ${item.primary_category ?? '—'} · ${item.primary_domain ?? '—'}`);
-        }
-        console.log('');
-      }
-    }));
-
-  hn
-    .command('classify')
-    .description('Classify Hacker News stories by category and domain using LLM (requires claude or codex CLI)')
-    .option('--limit <n>', 'Only classify N stories', (v: string) => Number(v))
-    .option('--all', 'Re-classify everything', false)
-    .action(safe(async (options) => {
-      if (!requireHnData()) return;
-      const engine = await resolveEngine();
-      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
-
-      const catStart = Date.now();
-      process.stderr.write('Classifying HN categories with LLM (batches of 30)...\n');
-      const catResult = await classifyHnCategoriesWithLlm({
-        engine,
-        all: options.all ?? false,
-        limit,
-        onBatch: (done: number, total: number) => {
-          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-          const elapsed = Math.round((Date.now() - catStart) / 1000);
-          process.stderr.write(`  Categories: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
-        },
-      });
-      console.log(`\nEngine: ${catResult.engine}`);
-      console.log(`Categories: ${catResult.classified}/${catResult.total} classified${catResult.failed ? ` (${catResult.failed} failed)` : ''}`);
-
-      const domStart = Date.now();
-      process.stderr.write('\nClassifying HN domains with LLM (batches of 30)...\n');
-      const domResult = await classifyHnDomainsWithLlm({
-        engine,
-        all: options.all ?? false,
-        limit,
-        onBatch: (done: number, total: number) => {
-          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-          const elapsed = Math.round((Date.now() - domStart) / 1000);
-          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
-        },
-      });
-      console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
-    }));
-
-  hn
-    .command('categories')
-    .description('Show Hacker News category distribution')
-    .action(safe(async () => {
-      if (!requireHnData()) return;
-      printHnDistribution(await getHnCategoryCounts());
-    }));
-
-  hn
-    .command('domains')
-    .description('Show Hacker News domain distribution')
-    .action(safe(async () => {
-      if (!requireHnData()) return;
-      printHnDistribution(await getHnDomainCounts());
-    }));
-
-  hn
-    .command('md')
-    .description('Export Hacker News stories as markdown notes')
-    .option('-o, --output <dir>', 'Output directory')
-    .option('--overwrite', 'Overwrite existing notes', false)
-    .option('--only-classified', 'Only export classified stories', false)
-    .action(safe(async (options) => {
-      const result = await exportHnMd({
-        outputDir: options.output,
-        overwrite: options.overwrite,
-        onlyClassified: options.onlyClassified,
-      });
-      console.log(`\n  Exported ${result.exported} notes (${result.skipped} skipped)`);
-      console.log(`  Output:  ${result.outputDir}`);
-    }));
-
-  hn
-    .command('path')
-    .description('Print the Hacker News data directory path')
-    .action(() => {
-      console.log(hnDataDir());
-    });
-
-  // ── gh-stars ─────────────────────────────────────────────────────────────
-
-  const ghStars = program
-    .command('gh-stars')
-    .description('GitHub stars commands');
-
-  ghStars
-    .command('sync')
-    .description('Sync your GitHub stars into the local Stars cache and index (requires gh auth)')
-    .action(safe(async () => {
-      process.stderr.write('Syncing GitHub stars with gh api...\n');
-      const result = await syncStars({
-        buildIndex: buildStarsIndex,
-      });
-      console.log('');
-      console.log(`  Total from GitHub: ${formatStarsNumber(result.total)}`);
-      console.log(`  Added:             ${formatStarsNumber(result.added)}`);
-      console.log(`  Updated:           ${formatStarsNumber(result.updated)}`);
-      console.log(`  Unstarred:         ${formatStarsNumber(result.unstarred)}`);
-      console.log(`  Indexed:           ${formatStarsNumber(result.indexed)}`);
-      console.log(`  Took:              ${(result.elapsedMs / 1000).toFixed(1)}s`);
-      console.log(`  Data:              ${starsDataDir()}`);
-    }));
-
-  ghStars
-    .command('fetch-readmes')
-    .description('Fetch README text and language data for synced GitHub stars (requires gh auth)')
-    .option('--limit <n>', 'Only fetch up to N repos', (v: string) => Number(v))
-    .option('--concurrency <n>', 'Parallel GitHub API requests', (v: string) => Number(v), 4)
-    .option('--force', 'Re-fetch repos even when readme_status is already set', false)
-    .option('--no-languages', 'Skip GitHub languages endpoint enrichment')
-    .action(safe(async (options) => {
-      if (!requireStarsData()) return;
-      const result = await fetchStarsReadmes({
-        limit: Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined,
-        concurrency: Number.isFinite(options.concurrency) && options.concurrency > 0 ? options.concurrency : undefined,
-        force: Boolean(options.force),
-        fetchLanguages: options.languages !== false,
-        onProgress: (done, total, id, status) => {
-          process.stderr.write(`  ${done}/${total} ${id} (${status})\n`);
-        },
-      });
-      console.log('');
-      console.log(`  Total:      ${formatStarsNumber(result.total)}`);
-      console.log(`  README ok:  ${formatStarsNumber(result.ok)}`);
-      console.log(`  No README:  ${formatStarsNumber(result.noReadme)}`);
-      console.log(`  Failed:     ${formatStarsNumber(result.fail)}`);
-      console.log(`  Took:       ${(result.elapsedMs / 1000).toFixed(1)}s`);
-    }));
-
-  ghStars
-    .command('classify')
-    .description('Classify starred GitHub repos by category and domain using LLM (requires claude or codex CLI)')
-    .option('--limit <n>', 'Only classify up to N repos', (v: string) => Number(v))
-    .option('--all', 'Re-classify repos that already have values', false)
-    .action(safe(async (options) => {
-      if (!requireStarsData()) return;
-      const engine = await resolveEngine();
-      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
-
-      const catStart = Date.now();
-      process.stderr.write('Classifying starred repo categories with LLM (batches of 25)...\n');
-      const catResult = await classifyStarsCategoriesWithLlm({
-        engine,
-        all: options.all ?? false,
-        limit,
-        onBatch: (done: number, total: number) => {
-          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-          const elapsed = Math.round((Date.now() - catStart) / 1000);
-          process.stderr.write(`  Categories: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
-        },
-      });
-      console.log(`\nEngine: ${catResult.engine}`);
-      console.log(`Categories: ${catResult.classified}/${catResult.total} classified${catResult.failed ? ` (${catResult.failed} failed)` : ''}`);
-
-      const domStart = Date.now();
-      process.stderr.write('\nClassifying starred repo domains with LLM (batches of 25)...\n');
-      const domResult = await classifyStarsDomainsWithLlm({
-        engine,
-        all: options.all ?? false,
-        limit,
-        onBatch: (done: number, total: number) => {
-          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-          const elapsed = Math.round((Date.now() - domStart) / 1000);
-          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
-        },
-      });
-      console.log(`Domains: ${domResult.classified}/${domResult.total} classified${domResult.failed ? ` (${domResult.failed} failed)` : ''}`);
-    }));
-
-  ghStars
-    .command('search <query...>')
-    .description('Full-text search starred GitHub repos')
-    .option('--language <name>', 'Filter by primary language')
-    .option('--topic <slug>', 'Filter by repo topic')
-    .option('--category <slug>', 'Filter by primary category')
-    .option('--domain <slug>', 'Filter by primary domain')
-    .option('--limit <n>', 'Max results', (v: string) => Number(v), 25)
-    .action(safe(async (parts: string[], options) => {
-      if (!requireStarsData()) return;
-      const results = await searchStars({
-        query: parts.join(' '),
-        language: options.language,
-        topic: options.topic,
-        category: options.category,
-        domain: options.domain,
-        limit: options.limit,
-      });
-      console.log(`\n  ${results.length} results\n`);
-      for (const result of results) {
-        console.log(`  ★${formatStarsNumber(result.stars)} ${result.id}`);
-        console.log(`    ${result.url}`);
-        console.log(`    ${result.language ?? '—'} · ${result.primaryCategory ?? '—'} · ${result.primaryDomain ?? '—'}`);
-        if (result.description) console.log(`    ${result.description}`);
-        if (result.snippet) console.log(`    ${result.snippet}`);
-        console.log('');
-      }
-    }));
-
-  ghStars
-    .command('list')
-    .description('List starred GitHub repos with filters')
-    .option('--query <query>', 'Text query')
-    .option('--language <name>', 'Filter by primary language')
-    .option('--topic <slug>', 'Filter by repo topic')
-    .option('--category <slug>', 'Filter by primary category')
-    .option('--domain <slug>', 'Filter by primary domain')
-    .option('--archived', 'Only archived repos')
-    .option('--fork', 'Only forked repos')
-    .option('--limit <n>', 'Max results', (v: string) => Number(v), 50)
-    .option('--offset <n>', 'Offset into results', (v: string) => Number(v), 0)
-    .option('--json', 'JSON output')
-    .action(safe(async (options) => {
-      if (!requireStarsData()) return;
-      const items = await listStars({
-        query: options.query,
-        language: options.language,
-        topic: options.topic,
-        category: options.category,
-        domain: options.domain,
-        archived: options.archived ? true : undefined,
-        fork: options.fork ? true : undefined,
-        limit: options.limit,
-        offset: options.offset,
-      });
-      if (options.json) {
-        console.log(JSON.stringify(items, null, 2));
-        return;
-      }
-      console.log(`\n  ${items.length} repos\n`);
-      for (const item of items) {
-        const flags = [item.archived ? 'archived' : '', item.fork ? 'fork' : '', item.readmeStatus ? `readme:${item.readmeStatus}` : '']
-          .filter(Boolean)
-          .join(' · ');
-        console.log(`  ★${formatStarsNumber(item.stars)} ${item.id}`);
-        console.log(`    ${item.language ?? '—'} · ${item.primaryCategory ?? '—'} · ${item.primaryDomain ?? '—'}`);
-        if (item.description) console.log(`    ${item.description}`);
-        if (item.topics) console.log(`    topics: ${summarizeTopics(item.topics)}`);
-        console.log(`    starred ${formatStarsDate(item.starredAt)} · pushed ${formatStarsDate(item.pushedAt)}${flags ? ` · ${flags}` : ''}`);
-        console.log(`    ${item.url}`);
-        console.log('');
-      }
-    }));
-
-  ghStars
-    .command('show <repo>')
-    .description('Show one starred GitHub repo in detail')
-    .option('--json', 'JSON output')
-    .action(safe(async (repo: string, options) => {
-      if (!requireStarsData()) return;
-      const item = await getStarById(repo);
-      if (!item) {
-        console.log(`  Repo not found: ${repo}`);
-        process.exitCode = 1;
-        return;
-      }
-      if (options.json) {
-        console.log(JSON.stringify(item, null, 2));
-        return;
-      }
-      console.log(`${item.id} · ${item.url}`);
-      if (item.description) console.log(item.description);
-      console.log(`language: ${item.language ?? '—'}`);
-      console.log(`stars: ${formatStarsNumber(item.stars)} · forks: ${formatStarsNumber(item.forks)} · open issues: ${formatStarsNumber(item.openIssues)}`);
-      console.log(`license: ${item.license ?? '—'} · homepage: ${item.homepage ?? '—'}`);
-      console.log(`category: ${item.primaryCategory ?? '—'} · domain: ${item.primaryDomain ?? '—'}`);
-      console.log(`starred: ${formatStarsDate(item.starredAt)} · pushed: ${formatStarsDate(item.pushedAt)} · synced: ${formatStarsDate(item.lastSyncedAt)}`);
-      if (item.topics) console.log(`topics: ${item.topics}`);
-      if (item.languagesJson) console.log(`languages_json: ${item.languagesJson}`);
-      if (item.readmeStatus) console.log(`readme_status: ${item.readmeStatus}`);
-      if (item.unstarredAt) console.log(`unstarred_at: ${item.unstarredAt}`);
-      if (item.readmeText) {
-        console.log('\nREADME\n');
-        console.log(item.readmeText);
-      }
-    }));
-
-  ghStars
-    .command('stats')
-    .description('Show aggregate stats for your starred GitHub repos')
-    .action(safe(async () => {
-      if (!requireStarsData()) return;
-      const stats = await getStarsStats();
-      console.log(`\n  Total: ${formatStarsNumber(stats.total)}  Classified: ${formatStarsNumber(stats.classified)}  README ok: ${formatStarsNumber(stats.withReadme)}`);
-      console.log(`  Active: ${formatStarsNumber(stats.active)}  Archived: ${formatStarsNumber(stats.archived)}  Forked: ${formatStarsNumber(stats.forked)}`);
-      console.log(`  Range: ${formatStarsDate(stats.oldest)} → ${formatStarsDate(stats.newest)}`);
-      console.log('\n  Top languages:');
-      for (const entry of stats.topLanguages) console.log(`    ${entry.language.padEnd(20)} ${entry.count}`);
-      console.log('\n  Top topics:');
-      for (const entry of stats.topTopics) console.log(`    ${entry.topic.padEnd(20)} ${entry.count}`);
-    }));
-
-  registerDistributionCommand(
-    ghStars,
-    'categories',
-    'Show starred GitHub repo category distribution',
+  registerStarsCommands({
+    program,
+    helpers: { safe, createSpinner, registerPathCommand, registerDistributionCommand },
     requireStarsData,
-    () => getStarsCategoryCounts(),
     printStarsDistribution,
-  );
+    formatStarsDate,
+    formatStarsNumber,
+    summarizeTopics,
+    readStarsMeta,
+    ghAuthSummary,
+  });
 
-  registerDistributionCommand(
-    ghStars,
-    'domains',
-    'Show starred GitHub repo domain distribution',
-    requireStarsData,
-    () => getStarsDomainCounts(),
-    printStarsDistribution,
-  );
+  registerWebCommands({
+    program,
+    helpers: { safe, createSpinner, registerPathCommand, registerDistributionCommand },
+    requireWebData,
+    printWebDistribution,
+    readWebMeta,
+    lightpandaSummary,
+    formatStarsDate,
+  });
 
-  ghStars
-    .command('md')
-    .description('Export starred GitHub repos as markdown notes')
-    .option('-o, --output <dir>', 'Output directory')
-    .option('--overwrite', 'Overwrite existing notes', false)
-    .option('--only-classified', 'Only export classified repos', false)
-    .action(safe(async (options) => {
-      const result = await exportStarsMd({
-        outputDir: options.output,
-        overwrite: options.overwrite,
-        onlyClassified: options.onlyClassified,
-      });
-      console.log(`\n  Exported ${result.exported} notes (${result.skipped} skipped)`);
-      console.log(`  Output:  ${result.outputDir}`);
-    }));
-
-  registerPathCommand(ghStars, 'Print the Stars data directory', starsDataDir);
-
-  ghStars
-    .command('status')
-    .description('Show Stars data, cache/index paths, and sync status')
-    .action(safe(async () => {
-      const hasData = fs.existsSync(starsCachePath()) || fs.existsSync(starsIndexPath());
-      const meta = readStarsMeta();
-      const stats = hasData ? await getStarsStats() : null;
-      console.log(`\n  Data dir:      ${starsDataDir()}`);
-      console.log(`  Cache file:    ${fs.existsSync(starsCachePath()) ? starsCachePath() : '(missing)'}`);
-      console.log(`  Search index:  ${fs.existsSync(starsIndexPath()) ? starsIndexPath() : '(missing)'}`);
-      console.log(`  Markdown dir:  ${starsMdDir()}`);
-      console.log(`  gh auth:      ${ghAuthSummary()}`);
-      console.log(`  Last sync:     ${formatStarsDate((meta?.lastSyncedAt as string | undefined) ?? null)}`);
-      if (meta) {
-        console.log(`  Last sync totals: api=${formatStarsNumber(Number(meta.totalFromApi ?? 0))} added=${formatStarsNumber(Number(meta.added ?? 0))} updated=${formatStarsNumber(Number(meta.updated ?? 0))} unstarred=${formatStarsNumber(Number(meta.unstarred ?? 0))}`);
-      }
-      if (stats) {
-        console.log(`  Indexed repos: ${formatStarsNumber(stats.total)} active (${formatStarsNumber(stats.classified)} classified, ${formatStarsNumber(stats.withReadme)} with README)`);
-      } else {
-        console.log('  Indexed repos: 0 active');
-      }
-    }));
-
-  // ── backward-compat aliases ─────────────────────────────────────────────
+  // ── hidden backward-compat aliases ────────────────────────────────────
 
   const bookmarksAlias = program.command('bookmarks').description('(alias) Bookmark commands').helpOption(false);
   for (const cmd of ['sync', 'search', 'list', 'show', 'stats', 'viz', 'classify', 'classify-domains',
