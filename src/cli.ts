@@ -456,6 +456,9 @@ function requireHnData(): boolean {
   No Hacker News stories synced yet.
 
   Run:
+    ft hn sync
+
+  Or, if Firefox cannot infer it:
     ft hn sync --username <your-hn-username>
 `);
     return false;

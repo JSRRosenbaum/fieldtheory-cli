@@ -76,7 +76,7 @@ test('ft hn classify prints a helpful message when no HN data exists', async () 
   try {
     await program.parseAsync(['node', 'ft', 'hn', 'classify']);
     assert.match(output, /No Hacker News stories synced yet/i);
-    assert.match(output, /ft hn sync --username/i);
+    assert.match(output, /ft hn sync(?:\s|$)/i);
   } finally {
     console.log = origLog;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
