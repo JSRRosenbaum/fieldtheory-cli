@@ -3,8 +3,11 @@ import { ensureDataDir, twitterBookmarksCachePath, twitterBookmarksMetaPath, twi
 import { loadChromeSessionConfig } from './config.js';
 import { extractChromeXCookies } from './chrome-cookies.js';
 import { extractFirefoxXCookies } from './firefox-cookies.js';
-import type { BookmarkBackfillState, BookmarkCacheMeta, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
-import { exportBookmarksForSyncSeed, updateQuotedTweets, updateBookmarkText } from './bookmarks-db.js';
+import { parseTimestampMs } from './date-utils.js';
+import type { BookmarkBackfillState, BookmarkCacheMeta, BookmarkFolder, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
+import { exportBookmarksForSyncSeed, updateQuotedTweets, updateBookmarkText, updateArticleContent } from './bookmarks-db.js';
+import type { ArticleUpdate } from './bookmarks-db.js';
+import { fetchArticle, resolveTcoLink } from './bookmark-enrich.js';
 
 const CHROME_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36';
 
@@ -13,6 +16,24 @@ const X_PUBLIC_BEARER =
 
 const BOOKMARKS_QUERY_ID = 'Z9GWmP0kP2dajyckAaDUBw';
 const BOOKMARKS_OPERATION = 'Bookmarks';
+
+// TweetResultByRestId — used by `--gaps` to re-fetch truncated note_tweets by
+// id. The queryId is hardcoded to match the bookmarks-feed convention; refresh
+// by searching for `operationName:"TweetResultByRestId"` inside the current
+// `abs.twimg.com/responsive-web/client-web/main.<hash>.js` bundle. Verified
+// working against Karpathy's 2039805659525644595 note_tweet on 2026-04-15.
+const TWEET_RESULT_BY_REST_ID_QUERY_ID = 'fHLDP3qFEjnTqhWBVvsREg';
+const TWEET_RESULT_BY_REST_ID_OPERATION = 'TweetResultByRestId';
+
+// ──────────────────────────────────────────────────────────────────────────
+// Folder endpoints — READ ONLY. We never POST/PUT/DELETE to X.
+// The folder feature makes exactly these two GraphQL GET calls, nothing else.
+// If you're adding a third, justify it in review and update this comment.
+// ──────────────────────────────────────────────────────────────────────────
+const BOOKMARK_FOLDERS_QUERY_ID = 'i78YDd0Tza-dV4SYs58kRg';
+const BOOKMARK_FOLDERS_OPERATION = 'BookmarkFoldersSlice';
+const BOOKMARK_FOLDER_TIMELINE_QUERY_ID = 'LML09uXDwh87F1zd7pbf2w';
+const BOOKMARK_FOLDER_TIMELINE_OPERATION = 'BookmarkFolderTimeline';
 
 const GRAPHQL_FEATURES = {
   graphql_timeline_v2_bookmark_timeline: true,
@@ -31,6 +52,7 @@ const GRAPHQL_FEATURES = {
   vibe_api_enabled: true,
   responsive_web_text_conversations_enabled: false,
   freedom_of_speech_not_reach_fetch_enabled: true,
+  longform_notetweets_consumption_enabled: true,
   longform_notetweets_rich_text_read_enabled: true,
   longform_notetweets_inline_media_enabled: true,
   responsive_web_enhance_cards_enabled: false,
@@ -102,26 +124,24 @@ function parseSnowflake(value?: string | null): bigint | null {
   }
 }
 
-function parseDateMs(value?: string | null): number | null {
-  if (!value) return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 const MAX_FUTURE_BOOKMARK_SKEW_MS = 5 * 60_000;
 
 export function sanitizeBookmarkedAt(record: BookmarkRecord): BookmarkRecord {
-  const bookmarkedAtMs = parseDateMs(record.bookmarkedAt);
+  if (record.ingestedVia === 'graphql') {
+    return record.bookmarkedAt == null ? record : { ...record, bookmarkedAt: null };
+  }
+
+  const bookmarkedAtMs = parseTimestampMs(record.bookmarkedAt);
   if (bookmarkedAtMs == null) {
     return record.bookmarkedAt == null ? record : { ...record, bookmarkedAt: null };
   }
 
-  const postedAtMs = parseDateMs(record.postedAt);
+  const postedAtMs = parseTimestampMs(record.postedAt);
   if (postedAtMs != null && bookmarkedAtMs < postedAtMs) {
     return { ...record, bookmarkedAt: null };
   }
 
-  const syncedAtMs = parseDateMs(record.syncedAt);
+  const syncedAtMs = parseTimestampMs(record.syncedAt);
   if (syncedAtMs != null && bookmarkedAtMs > syncedAtMs + MAX_FUTURE_BOOKMARK_SKEW_MS) {
     return { ...record, bookmarkedAt: null };
   }
@@ -142,13 +162,19 @@ function sanitizeRecords(records: BookmarkRecord[]): { records: BookmarkRecord[]
 function parseBookmarkTimestamp(record: BookmarkRecord): number | null {
   const candidates = [record.bookmarkedAt, record.postedAt, record.syncedAt];
   for (const candidate of candidates) {
-    const parsed = parseDateMs(candidate);
+    const parsed = parseTimestampMs(candidate);
     if (parsed != null) return parsed;
   }
   return null;
 }
 
 function compareBookmarkChronology(a: BookmarkRecord, b: BookmarkRecord): number {
+  const aSortIndex = parseSnowflake(a.sortIndex);
+  const bSortIndex = parseSnowflake(b.sortIndex);
+  if (aSortIndex != null && bSortIndex != null && aSortIndex !== bSortIndex) {
+    return aSortIndex > bSortIndex ? 1 : -1;
+  }
+
   const aTimestamp = parseBookmarkTimestamp(a);
   const bTimestamp = parseBookmarkTimestamp(b);
   if (aTimestamp != null && bTimestamp != null && aTimestamp !== bTimestamp) {
@@ -273,9 +299,10 @@ export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRec
       const qtUser = qtTweet?.core?.user_results?.result;
       const qtHandle = qtUser?.core?.screen_name ?? qtUser?.legacy?.screen_name;
       const qtMediaEntities = qtLegacy?.extended_entities?.media ?? qtLegacy?.entities?.media ?? [];
+      const qtNoteText = qtTweet?.note_tweet?.note_tweet_results?.result?.text;
       quotedTweet = {
         id: qtId,
-        text: qtLegacy.full_text ?? qtLegacy.text ?? '',
+        text: qtNoteText ?? qtLegacy.full_text ?? qtLegacy.text ?? '',
         authorHandle: qtHandle,
         authorName: qtUser?.core?.name ?? qtUser?.legacy?.name,
         authorProfileImageUrl:
@@ -334,19 +361,6 @@ export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRec
   };
 }
 
-const TWITTER_SNOWFLAKE_EPOCH = 1288834974657n;
-
-function snowflakeToIso(snowflake: string): string | null {
-  try {
-    const id = BigInt(snowflake);
-    const ms = Number(id >> 22n) + Number(TWITTER_SNOWFLAKE_EPOCH);
-    const date = new Date(ms);
-    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
-  } catch {
-    return null;
-  }
-}
-
 export function parseBookmarksResponse(json: any, now?: string): PageResult {
   const ts = now ?? new Date().toISOString();
   const instructions = json?.data?.bookmark_timeline_v2?.timeline?.instructions ?? [];
@@ -371,10 +385,7 @@ export function parseBookmarksResponse(json: any, now?: string): PageResult {
 
     const record = convertTweetToRecord(tweetResult, ts);
     if (record) {
-      // Extract bookmarkedAt from the entry's sortIndex (snowflake timestamp)
-      if (entry.sortIndex) {
-        record.bookmarkedAt = snowflakeToIso(entry.sortIndex) ?? record.bookmarkedAt;
-      }
+      record.sortIndex = typeof entry.sortIndex === 'string' ? entry.sortIndex : null;
       records.push(sanitizeBookmarkedAt(record));
     }
   }
@@ -446,6 +457,7 @@ export function mergeRecords(
   for (const record of incoming) {
     const prev = byId.get(record.id);
     if (!prev) added += 1;
+    // Preserve folder arrays from prev since main sync never carries folder data.
     byId.set(record.id, mergeBookmarkRecord(prev, record));
   }
   const merged = Array.from(byId.values());
@@ -523,9 +535,7 @@ export async function syncBookmarksGraphQL(
   const loaded = await loadExistingBookmarks();
   let existing = loaded.records;
   const bookmarkedAtRepaired = loaded.repaired;
-  const newestKnownId = incremental
-    ? existing.slice().sort((a, b) => compareBookmarkChronology(b, a))[0]?.id
-    : undefined;
+  const newestKnownId = incremental ? existing[0]?.id : undefined;
   const previousMeta = (await pathExists(metaPath))
     ? await readJson<BookmarkCacheMeta>(metaPath)
     : undefined;
@@ -721,17 +731,706 @@ export async function syncBookmarksGraphQL(
   };
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// Bookmark folders (READ ONLY — GET requests only)
+//
+// Mirror semantics: for each folder we walk successfully, the local cache
+// is updated to reflect X's CURRENT state of that folder. No stale data
+// accumulates. NEVER writes to X — only reads.
+// ──────────────────────────────────────────────────────────────────────────
+
+function buildFoldersListUrl(): string {
+  const params = new URLSearchParams({
+    variables: JSON.stringify({}),
+    features: JSON.stringify(GRAPHQL_FEATURES),
+  });
+  return `https://x.com/i/api/graphql/${BOOKMARK_FOLDERS_QUERY_ID}/${BOOKMARK_FOLDERS_OPERATION}?${params}`;
+}
+
+function buildFolderTimelineUrl(folderId: string, cursor?: string, count = 20): string {
+  const variables: Record<string, unknown> = {
+    bookmark_collection_id: folderId,
+    count,
+  };
+  if (cursor) variables.cursor = cursor;
+  const params = new URLSearchParams({
+    variables: JSON.stringify(variables),
+    features: JSON.stringify(GRAPHQL_FEATURES),
+  });
+  return `https://x.com/i/api/graphql/${BOOKMARK_FOLDER_TIMELINE_QUERY_ID}/${BOOKMARK_FOLDER_TIMELINE_OPERATION}?${params}`;
+}
+
+export async function fetchBookmarkFolders(
+  csrfToken: string,
+  cookieHeader?: string,
+): Promise<BookmarkFolder[]> {
+  const response = await fetch(buildFoldersListUrl(), {
+    headers: buildHeaders(csrfToken, cookieHeader),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(
+      `BookmarkFoldersSlice API returned ${response.status}.\n` +
+        `Response: ${text.slice(0, 300)}\n\n` +
+        (response.status === 401 || response.status === 403
+          ? 'Fix: Your X session may have expired. Open your browser, log into x.com, and retry.'
+          : 'This may be a temporary issue. Try again in a few minutes.')
+    );
+  }
+
+  const json = await response.json();
+  // Try the known response paths in order (X has used a few shapes).
+  const items: any[] =
+    json?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items ??
+    json?.data?.viewer?.bookmark_collections_slice?.items ??
+    json?.data?.bookmark_collections_slice?.items ??
+    [];
+
+  return items
+    .map((item: any) => ({
+      id: String(item.id ?? item.rest_id ?? ''),
+      name: String(item.name ?? ''),
+    }))
+    .filter((f) => f.id && f.name);
+}
+
+export function parseFolderTimelineResponse(json: any, now?: string): PageResult {
+  const ts = now ?? new Date().toISOString();
+  // Try both known response paths — X has used both at various times.
+  const instructions =
+    json?.data?.bookmark_collection_timeline?.timeline?.instructions ??
+    json?.data?.bookmark_folder_timeline?.timeline?.instructions ??
+    [];
+
+  const entries: any[] = [];
+  for (const inst of instructions) {
+    if (inst.type === 'TimelineAddEntries' && Array.isArray(inst.entries)) {
+      entries.push(...inst.entries);
+    }
+  }
+
+  const records: BookmarkRecord[] = [];
+  let nextCursor: string | undefined;
+
+  for (const entry of entries) {
+    if (typeof entry.entryId === 'string' && entry.entryId.startsWith('cursor-bottom')) {
+      nextCursor = entry.content?.value;
+      continue;
+    }
+    const tweetResult = entry?.content?.itemContent?.tweet_results?.result;
+    if (!tweetResult) continue;
+    const record = convertTweetToRecord(tweetResult, ts);
+    if (record) {
+      record.sortIndex = typeof entry.sortIndex === 'string' ? entry.sortIndex : null;
+      records.push(sanitizeBookmarkedAt(record));
+    }
+  }
+
+  return { records, nextCursor };
+}
+
+async function fetchFolderPage(
+  csrfToken: string,
+  folderId: string,
+  cursor?: string,
+  cookieHeader?: string,
+  pageSize = 20,
+): Promise<PageResult> {
+  let lastError: Error | undefined;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = await fetch(buildFolderTimelineUrl(folderId, cursor, pageSize), {
+      headers: buildHeaders(csrfToken, cookieHeader),
+    });
+
+    if (response.status === 429) {
+      const waitSec = Math.min(15 * Math.pow(2, attempt), 120);
+      lastError = new Error(`Rate limited (429) on attempt ${attempt + 1}`);
+      await new Promise((r) => setTimeout(r, waitSec * 1000));
+      continue;
+    }
+    if (response.status >= 500) {
+      lastError = new Error(`Server error (${response.status}) on attempt ${attempt + 1}`);
+      await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
+      continue;
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(
+        `BookmarkFolderTimeline API returned ${response.status}.\n` +
+          `Response: ${text.slice(0, 300)}`
+      );
+    }
+
+    const json = await response.json();
+    return parseFolderTimelineResponse(json);
+  }
+
+  throw lastError ?? new Error('BookmarkFolderTimeline: all retry attempts failed.');
+}
+
+export interface FolderWalkResult {
+  /** True only if we paginated to the natural end of the folder. */
+  complete: boolean;
+  records: BookmarkRecord[];
+}
+
+/** Soft cap on walked records per folder. Folders larger than this abort
+ * with complete=false so the caller skips modifying DB state. 50k records
+ * is comfortably above any realistic X bookmark folder. */
+const MAX_RECORDS_PER_FOLDER = 50_000;
+
+export async function walkFolderTimeline(
+  csrfToken: string,
+  folderId: string,
+  options: { cookieHeader?: string; delayMs?: number; pageSize?: number; maxPages?: number } = {},
+): Promise<FolderWalkResult> {
+  const delayMs = options.delayMs ?? 600;
+  const pageSize = Math.max(1, Math.min(options.pageSize ?? 20, 100));
+  const maxPages = options.maxPages ?? 1000;
+
+  const seen = new Map<string, BookmarkRecord>();
+  let cursor: string | undefined;
+  let page = 0;
+
+  while (page < maxPages) {
+    const result = await fetchFolderPage(csrfToken, folderId, cursor, options.cookieHeader, pageSize);
+    page += 1;
+
+    for (const r of result.records) seen.set(r.id, r);
+
+    // Defensive: stop walking if we blow past the soft cap. Treat as incomplete
+    // so the caller skips modifying state — we'd rather leave tags stale than
+    // risk OOM or an endless pagination loop.
+    if (seen.size > MAX_RECORDS_PER_FOLDER) {
+      return { complete: false, records: Array.from(seen.values()) };
+    }
+
+    if (!result.nextCursor) {
+      return { complete: true, records: Array.from(seen.values()) };
+    }
+
+    cursor = result.nextCursor;
+    if (page < maxPages) await new Promise((r) => setTimeout(r, delayMs));
+  }
+
+  return { complete: false, records: Array.from(seen.values()) };
+}
+
+export interface FolderMirrorStats {
+  added: number;     // new records added during the mirror
+  tagged: number;    // existing records that gained this folder tag
+  untagged: number;  // existing records that lost this folder tag
+  unchanged: number; // records that already had the tag and still do
+}
+
+/**
+ * Return a new record with every occurrence of this folder id removed
+ * from both parallel arrays. Returns the same reference unchanged if the
+ * folder wasn't present. Uses filter rather than indexOf so duplicate ids
+ * (from a corrupted JSONL, say) are all cleared, not just the first.
+ */
+function withoutFolder(record: BookmarkRecord, folderId: string): BookmarkRecord {
+  const oldIds = record.folderIds ?? [];
+  if (!oldIds.includes(folderId)) return record;
+  const oldNames = record.folderNames ?? [];
+  const newIds: string[] = [];
+  const newNames: string[] = [];
+  for (let i = 0; i < oldIds.length; i++) {
+    if (oldIds[i] === folderId) continue;
+    newIds.push(oldIds[i]);
+    newNames.push(oldNames[i] ?? '');
+  }
+  return { ...record, folderIds: newIds, folderNames: newNames };
+}
+
+/**
+ * Return a new record with this folder present exactly once.
+ * Removes any prior instances of this folder id first (defensive against
+ * corrupt duplicates), then appends a single clean entry with the current
+ * display name. Handles folder rename on X as a side effect.
+ */
+function withFolder(record: BookmarkRecord, folder: BookmarkFolder): BookmarkRecord {
+  const oldIds = record.folderIds ?? [];
+  const oldNames = record.folderNames ?? [];
+
+  // Fast path: already tagged exactly once with the current name — no-op.
+  const firstIdx = oldIds.indexOf(folder.id);
+  const matchCount = oldIds.reduce((n, id) => (id === folder.id ? n + 1 : n), 0);
+  if (matchCount === 1 && oldNames[firstIdx] === folder.name) return record;
+
+  // Slow path: remove every existing occurrence (defensive against duplicates)
+  // and append exactly one clean entry.
+  const cleanedIds: string[] = [];
+  const cleanedNames: string[] = [];
+  for (let i = 0; i < oldIds.length; i++) {
+    if (oldIds[i] === folder.id) continue;
+    cleanedIds.push(oldIds[i]);
+    cleanedNames.push(oldNames[i] ?? '');
+  }
+  return {
+    ...record,
+    folderIds: [...cleanedIds, folder.id],
+    folderNames: [...cleanedNames, folder.name],
+  };
+}
+
+/**
+ * Apply a folder mirror to the record set.
+ *
+ * IMPORTANT: only call with records from a COMPLETE walk
+ * (FolderWalkResult.complete === true). On incomplete walks, do not call —
+ * old data stays intact rather than being corrupted.
+ *
+ * Semantics (mirror X's current state for this one folder):
+ *  - Records in walked set gain/keep the folder tag
+ *  - Records NOT in walked set have this folder tag removed (if present)
+ *  - Other folder tags on the same records are untouched
+ *  - Records for tweets we've never seen are added with this folder tag
+ */
+export function applyFolderMirror(
+  existing: BookmarkRecord[],
+  folder: BookmarkFolder,
+  walkedRecords: BookmarkRecord[],
+): { merged: BookmarkRecord[]; stats: FolderMirrorStats } {
+  const byId = new Map(existing.map((r) => [r.id, r]));
+  const walkedIds = new Set(walkedRecords.map((r) => r.id));
+
+  let added = 0;
+  let tagged = 0;
+  let untagged = 0;
+  let unchanged = 0;
+
+  // Pass 1: remove this folder's tag from records no longer in the folder.
+  for (const [id, record] of byId) {
+    if (walkedIds.has(id)) continue;
+    const stripped = withoutFolder(record, folder.id);
+    if (stripped !== record) {
+      byId.set(id, stripped);
+      untagged += 1;
+    }
+  }
+
+  // Pass 2: tag records currently in the folder.
+  for (const walked of walkedRecords) {
+    const prev = byId.get(walked.id);
+
+    if (!prev) {
+      byId.set(walked.id, withFolder(walked, folder));
+      added += 1;
+      continue;
+    }
+
+    const wasTagged = (prev.folderIds ?? []).includes(folder.id);
+    const base = mergeBookmarkRecord(prev, walked);
+    byId.set(walked.id, withFolder(base, folder));
+    if (wasTagged) unchanged += 1;
+    else tagged += 1;
+  }
+
+  const merged = Array.from(byId.values());
+  merged.sort((a, b) => compareBookmarkChronology(b, a));
+  return { merged, stats: { added, tagged, untagged, unchanged } };
+}
+
+/**
+ * Remove a folder tag from every record. Used for orphan cleanup when a
+ * folder has been deleted on X.
+ */
+export function clearFolderEverywhere(
+  existing: BookmarkRecord[],
+  folderId: string,
+): { merged: BookmarkRecord[]; cleared: number } {
+  let cleared = 0;
+  const merged = existing.map((record) => {
+    const next = withoutFolder(record, folderId);
+    if (next !== record) cleared += 1;
+    return next;
+  });
+  return { merged, cleared };
+}
+
+export interface FolderSyncOptions {
+  csrfToken?: string;
+  cookieHeader?: string;
+  browser?: string;
+  chromeUserDataDir?: string;
+  chromeProfileDirectory?: string;
+  firefoxProfileDir?: string;
+  /** If set, sync only the folder with this id (resolved ahead of time). */
+  onlyFolderId?: string;
+  /**
+   * If set, sync only the folder matching this display name.
+   * Resolved against the fetched folder list (case-insensitive
+   * exact-match, then unambiguous prefix).
+   */
+  onlyFolderName?: string;
+  delayMs?: number;
+  onProgress?: (status: FolderSyncProgress) => void;
+}
+
+export interface FolderSyncProgress {
+  phase: 'listing' | 'walking' | 'applying' | 'done';
+  folder?: BookmarkFolder;
+  folderIndex?: number;
+  totalFolders?: number;
+  stats?: FolderMirrorStats;
+}
+
+export interface FolderSyncResult {
+  folders: BookmarkFolder[];
+  perFolder: Array<{ folder: BookmarkFolder; stats: FolderMirrorStats | null; skipped?: string }>;
+  totalAdded: number;
+  totalTagged: number;
+  totalUntagged: number;
+  skippedFolders: Array<{ folder: BookmarkFolder; reason: string }>;
+  orphanFoldersCleared: Array<{ folderId: string; recordsAffected: number }>;
+}
+
+async function resolveFolderSyncCookies(
+  options: FolderSyncOptions,
+): Promise<{ csrfToken: string; cookieHeader?: string }> {
+  if (options.csrfToken) {
+    return { csrfToken: options.csrfToken, cookieHeader: options.cookieHeader };
+  }
+  const config = loadChromeSessionConfig({ browserId: options.browser });
+  if (config.browser.cookieBackend === 'firefox') {
+    const cookies = extractFirefoxXCookies(options.firefoxProfileDir);
+    return { csrfToken: cookies.csrfToken, cookieHeader: cookies.cookieHeader };
+  }
+  const chromeDir = options.chromeUserDataDir ?? config.chromeUserDataDir;
+  const chromeProfile = options.chromeProfileDirectory ?? config.chromeProfileDirectory;
+  const cookies = extractChromeXCookies(chromeDir, chromeProfile, config.browser);
+  return { csrfToken: cookies.csrfToken, cookieHeader: cookies.cookieHeader };
+}
+
+/**
+ * Persist the record set and update meta so `ft status` reflects the new total.
+ * Folder sync can change `totalBookmarks` if the walk discovers records the main
+ * timeline missed; without this, meta stays stale.
+ */
+async function persistFolderCheckpoint(
+  cachePath: string,
+  metaPath: string,
+  records: BookmarkRecord[],
+): Promise<void> {
+  await writeJsonLines(cachePath, records);
+  const syncedAt = new Date().toISOString();
+  const previousMeta: BookmarkCacheMeta | undefined = (await pathExists(metaPath))
+    ? await readJson<BookmarkCacheMeta>(metaPath)
+    : undefined;
+  await writeJson(metaPath, {
+    provider: 'twitter',
+    schemaVersion: 1,
+    lastFullSyncAt: previousMeta?.lastFullSyncAt,
+    lastIncrementalSyncAt: syncedAt,
+    totalBookmarks: records.length,
+  } satisfies BookmarkCacheMeta);
+}
+
+export async function syncBookmarkFolders(
+  options: FolderSyncOptions = {},
+): Promise<FolderSyncResult> {
+  const { csrfToken, cookieHeader } = await resolveFolderSyncCookies(options);
+  const delayMs = options.delayMs ?? 600;
+
+  ensureDataDir();
+  const cachePath = twitterBookmarksCachePath();
+  const metaPath = twitterBookmarksMetaPath();
+  const loaded = await loadExistingBookmarks();
+  let existing = loaded.records;
+
+  options.onProgress?.({ phase: 'listing' });
+  const allFolders = await fetchBookmarkFolders(csrfToken, cookieHeader);
+
+  let targetFolders: BookmarkFolder[];
+  if (options.onlyFolderId) {
+    const match = allFolders.find((f) => f.id === options.onlyFolderId);
+    if (!match) {
+      throw new Error(
+        `Folder "${options.onlyFolderName ?? options.onlyFolderId}" not found on X. ` +
+          `Available: ${allFolders.map((f) => f.name).join(', ') || '(none)'}`
+      );
+    }
+    targetFolders = [match];
+  } else if (options.onlyFolderName) {
+    // Resolve name against fetched list: exact match (case-insensitive) > unambiguous prefix.
+    // Trim whitespace so `ft sync --folder " Coding "` works the same as `--folder Coding`.
+    const lower = options.onlyFolderName.trim().toLowerCase();
+    const exact = allFolders.find((f) => f.name.trim().toLowerCase() === lower);
+    const prefix = allFolders.filter((f) => f.name.trim().toLowerCase().startsWith(lower));
+    const resolved = exact ?? (prefix.length === 1 ? prefix[0] : undefined);
+    if (!resolved) {
+      const hint = prefix.length > 1
+        ? `Multiple matches: ${prefix.map((f) => f.name).join(', ')}. Be more specific.`
+        : `Available: ${allFolders.map((f) => f.name).join(', ') || '(none)'}`;
+      throw new Error(`No folder matches "${options.onlyFolderName}". ${hint}`);
+    }
+    targetFolders = [resolved];
+  } else {
+    targetFolders = allFolders;
+  }
+
+  const perFolder: Array<{ folder: BookmarkFolder; stats: FolderMirrorStats | null; skipped?: string }> = [];
+  const skippedFolders: Array<{ folder: BookmarkFolder; reason: string }> = [];
+  let totalAdded = 0;
+  let totalTagged = 0;
+  let totalUntagged = 0;
+
+  for (let i = 0; i < targetFolders.length; i++) {
+    const folder = targetFolders[i];
+    options.onProgress?.({ phase: 'walking', folder, folderIndex: i, totalFolders: targetFolders.length });
+
+    let walkResult: FolderWalkResult;
+    try {
+      walkResult = await walkFolderTimeline(csrfToken, folder.id, { cookieHeader, delayMs });
+    } catch (err) {
+      const reason = (err as Error).message ?? 'unknown error';
+      skippedFolders.push({ folder, reason });
+      perFolder.push({ folder, stats: null, skipped: reason });
+      continue;
+    }
+
+    if (!walkResult.complete) {
+      const reason = 'incomplete walk (hit page limit)';
+      skippedFolders.push({ folder, reason });
+      perFolder.push({ folder, stats: null, skipped: reason });
+      continue;
+    }
+
+    // A complete walk with 0 records is a legitimate state: the user may have
+    // intentionally emptied the folder on X. Mirror semantics require us to
+    // clear any prior tags for this folder. We rely on walkFolderTimeline's
+    // `complete: true` signal — not a heuristic about prior state — to know
+    // the walk is authoritative.
+    const mirror = applyFolderMirror(existing, folder, walkResult.records);
+    existing = mirror.merged;
+    perFolder.push({ folder, stats: mirror.stats });
+    totalAdded += mirror.stats.added;
+    totalTagged += mirror.stats.tagged;
+    totalUntagged += mirror.stats.untagged;
+
+    options.onProgress?.({
+      phase: 'applying',
+      folder,
+      folderIndex: i,
+      totalFolders: targetFolders.length,
+      stats: mirror.stats,
+    });
+
+    // Checkpoint after each successful folder so a crash loses at most one folder's work.
+    // Also updates bookmarks-meta.json so `ft status` reflects the new total.
+    await persistFolderCheckpoint(cachePath, metaPath, existing);
+
+    if (i < targetFolders.length - 1) {
+      await new Promise((r) => setTimeout(r, Math.max(delayMs, 1000)));
+    }
+  }
+
+  // Orphan cleanup: only on full sync (not single-folder mode).
+  const orphanFoldersCleared: Array<{ folderId: string; recordsAffected: number }> = [];
+  if (!options.onlyFolderId) {
+    const currentFolderIds = new Set(allFolders.map((f) => f.id));
+    const knownTaggedIds = new Set<string>();
+    for (const r of existing) {
+      for (const fid of r.folderIds ?? []) knownTaggedIds.add(fid);
+    }
+    for (const fid of knownTaggedIds) {
+      if (currentFolderIds.has(fid)) continue;
+      const { merged, cleared } = clearFolderEverywhere(existing, fid);
+      existing = merged;
+      if (cleared > 0) orphanFoldersCleared.push({ folderId: fid, recordsAffected: cleared });
+    }
+    if (orphanFoldersCleared.length > 0) {
+      await persistFolderCheckpoint(cachePath, metaPath, existing);
+    }
+  }
+
+  options.onProgress?.({ phase: 'done' });
+
+  return {
+    folders: allFolders,
+    perFolder,
+    totalAdded,
+    totalTagged,
+    totalUntagged,
+    skippedFolders,
+    orphanFoldersCleared,
+  };
+}
+
 // ── Gap-fill: backfill missing data for existing bookmarks ────────────
 
 const SYNDICATION_URL = 'https://cdn.syndication.twimg.com/tweet-result';
 
-interface SyndicationResult {
+// Features sent with TweetResultByRestId. The only one that actually matters
+// for the gap-fill bug is `longform_notetweets_consumption_enabled` — without
+// it, the response omits `note_tweet` entirely and long-form tweets come back
+// as a 275-char preview. The rest mirror what x.com's own web client sends so
+// X doesn't 400 the request for an unknown feature set.
+const TWEET_RESULT_FEATURES = {
+  creator_subscriptions_tweet_preview_api_enabled: true,
+  premium_content_api_read_enabled: true,
+  communities_web_enable_tweet_community_results_fetch: true,
+  c9s_tweet_anatomy_moderator_badge_enabled: true,
+  responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+  responsive_web_grok_analyze_post_followups_enabled: false,
+  responsive_web_jetfuel_frame: false,
+  responsive_web_grok_share_attachment_enabled: false,
+  responsive_web_grok_annotations_enabled: false,
+  articles_preview_enabled: true,
+  responsive_web_edit_tweet_api_enabled: true,
+  graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+  view_counts_everywhere_api_enabled: true,
+  longform_notetweets_consumption_enabled: true,
+  responsive_web_twitter_article_tweet_consumption_enabled: true,
+  content_disclosure_indicator_enabled: false,
+  content_disclosure_ai_generated_indicator_enabled: false,
+  responsive_web_grok_show_grok_translated_post: false,
+  responsive_web_grok_analysis_button_from_backend: false,
+  post_ctas_fetch_enabled: false,
+  rweb_cashtags_enabled: true,
+  freedom_of_speech_not_reach_fetch_enabled: true,
+  standardized_nudges_misinfo: true,
+  tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+  longform_notetweets_rich_text_read_enabled: true,
+  longform_notetweets_inline_media_enabled: true,
+  profile_label_improvements_pcf_label_in_post_enabled: true,
+  responsive_web_profile_redirect_enabled: false,
+  rweb_tipjar_consumption_enabled: true,
+  verified_phone_label_enabled: false,
+  responsive_web_grok_image_annotation_enabled: false,
+  responsive_web_grok_imagine_annotation_enabled: false,
+  responsive_web_grok_community_note_auto_translation_is_enabled: false,
+  responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+  responsive_web_graphql_timeline_navigation_enabled: true,
+  responsive_web_enhance_cards_enabled: false,
+};
+
+export type TweetFetchSource = 'graphql' | 'syndication';
+
+export interface TweetFetchResult {
   snapshot: QuotedTweetSnapshot | null;
   status: 'ok' | 'empty' | 'not_found' | 'forbidden' | 'rate_limited' | 'server_error' | 'error';
   httpStatus?: number;
+  /**
+   * Which backend produced this result. `'graphql'` is authoritative for
+   * note_tweet expansion; `'syndication'` cannot see note_tweet bodies and so
+   * a `'syndication'` + `'ok'` result with a 275-char preview must not be
+   * treated as settling Gap 2.
+   */
+  source?: TweetFetchSource;
 }
 
-async function fetchTweetViaSyndication(tweetId: string): Promise<SyndicationResult> {
+export function parseTweetResultByRestId(json: any, tweetId: string): QuotedTweetSnapshot | null {
+  const result = json?.data?.tweetResult?.result;
+  if (!result) return null;
+  // X may wrap the tweet inside a TweetWithVisibilityResults / TweetTombstone.
+  // Unwrap the same way the bookmarks parser does in convertTweetToRecord.
+  const tweet = result.tweet ?? result;
+  const legacy = tweet?.legacy;
+  if (!legacy) return null;
+
+  const noteText = tweet?.note_tweet?.note_tweet_results?.result?.text;
+  const text = noteText ?? legacy.full_text ?? legacy.text ?? '';
+  if (!text) return null;
+
+  const userResult = tweet?.core?.user_results?.result;
+  const handle = userResult?.core?.screen_name ?? userResult?.legacy?.screen_name;
+  const mediaEntities: any[] = legacy?.extended_entities?.media ?? legacy?.entities?.media ?? [];
+  const resolvedId = String(legacy.id_str ?? tweet?.rest_id ?? tweetId);
+
+  return {
+    id: resolvedId,
+    text,
+    authorHandle: handle,
+    authorName: userResult?.core?.name ?? userResult?.legacy?.name,
+    authorProfileImageUrl:
+      userResult?.avatar?.image_url ?? userResult?.legacy?.profile_image_url_https,
+    postedAt: legacy.created_at ?? null,
+    media: mediaEntities.map((m: any) => m.media_url_https ?? m.media_url).filter(Boolean),
+    mediaObjects: mediaEntities.map((m: any) => ({
+      type: m.type,
+      url: m.media_url_https ?? m.media_url,
+      expandedUrl: m.expanded_url,
+      width: m.original_info?.width,
+      height: m.original_info?.height,
+    })),
+    url: `https://x.com/${handle ?? '_'}/status/${resolvedId}`,
+  };
+}
+
+function buildTweetResultByRestIdUrl(tweetId: string): string {
+  const variables = {
+    tweetId,
+    withCommunity: false,
+    includePromotedContent: false,
+    withVoice: false,
+  };
+  const params = new URLSearchParams({
+    variables: JSON.stringify(variables),
+    features: JSON.stringify(TWEET_RESULT_FEATURES),
+  });
+  return `https://x.com/i/api/graphql/${TWEET_RESULT_BY_REST_ID_QUERY_ID}/${TWEET_RESULT_BY_REST_ID_OPERATION}?${params}`;
+}
+
+export async function fetchTweetByIdViaGraphQL(
+  tweetId: string,
+  csrfToken: string,
+  cookieHeader?: string,
+): Promise<TweetFetchResult> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(buildTweetResultByRestIdUrl(tweetId), {
+        headers: buildHeaders(csrfToken, cookieHeader),
+      });
+    } catch {
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      continue;
+    }
+
+    if (response.ok) {
+      let json: any;
+      try {
+        json = await response.json();
+      } catch {
+        return { snapshot: null, status: 'error', source: 'graphql' };
+      }
+      // Tombstoned / deleted tweets come back with a result.__typename like
+      // TweetTombstone or TweetUnavailable and no legacy block.
+      const result = json?.data?.tweetResult?.result;
+      const typename = result?.__typename;
+      if (!result || typename === 'TweetTombstone' || typename === 'TweetUnavailable') {
+        return { snapshot: null, status: 'not_found', source: 'graphql' };
+      }
+      const snapshot = parseTweetResultByRestId(json, tweetId);
+      if (!snapshot) return { snapshot: null, status: 'empty', source: 'graphql' };
+      return { snapshot, status: 'ok', source: 'graphql' };
+    }
+
+    if (response.status === 429) {
+      await new Promise((r) => setTimeout(r, Math.min(15 * Math.pow(2, attempt), 120) * 1000));
+      continue;
+    }
+    if (response.status >= 500) {
+      await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
+      continue;
+    }
+    if (response.status === 404) {
+      return { snapshot: null, status: 'not_found', httpStatus: 404, source: 'graphql' };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { snapshot: null, status: 'forbidden', httpStatus: response.status, source: 'graphql' };
+    }
+    // Other 4xx (400 usually means X rotated feature flags / queryId) — don't retry.
+    return { snapshot: null, status: 'error', httpStatus: response.status, source: 'graphql' };
+  }
+  return { snapshot: null, status: 'rate_limited', source: 'graphql' };
+}
+
+async function fetchTweetViaSyndication(tweetId: string): Promise<TweetFetchResult> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const response = await fetch(`${SYNDICATION_URL}?id=${tweetId}&token=x`, {
       headers: {
@@ -741,11 +1440,12 @@ async function fetchTweetViaSyndication(tweetId: string): Promise<SyndicationRes
 
     if (response.ok) {
       const data = await response.json() as any;
-      if (!data?.text) return { snapshot: null, status: 'empty' };
+      if (!data?.text) return { snapshot: null, status: 'empty', source: 'syndication' };
       const handle = data.user?.screen_name;
       const mediaEntities: any[] = data.mediaDetails ?? [];
       return {
         status: 'ok',
+        source: 'syndication',
         snapshot: {
           id: String(data.id_str ?? tweetId),
           text: data.text,
@@ -775,19 +1475,29 @@ async function fetchTweetViaSyndication(tweetId: string): Promise<SyndicationRes
     }
     // 404/403 — tweet unavailable, don't retry
     const status = response.status === 404 ? 'not_found' as const : 'forbidden' as const;
-    return { snapshot: null, status, httpStatus: response.status };
+    return { snapshot: null, status, httpStatus: response.status, source: 'syndication' };
   }
-  return { snapshot: null, status: 'rate_limited' };
+  return { snapshot: null, status: 'rate_limited', source: 'syndication' };
 }
 
 // Text >= 275 chars may be truncated by Twitter's legacy.full_text limit
 const TRUNCATION_THRESHOLD = 275;
+
+const GAP_FILL_FAILURE_REASONS: Record<string, string> = {
+  empty: 'tweet exists but has no text content',
+  not_found: 'deleted or does not exist',
+  forbidden: 'private or suspended account',
+  rate_limited: 'rate limited after 4 retries',
+  server_error: 'X server error after 4 retries',
+  error: 'X GraphQL rejected the request (likely rotated queryId or feature flags)',
+};
 
 export interface GapFillProgress {
   done: number;
   total: number;
   quotedFetched: number;
   textExpanded: number;
+  articlesEnriched: number;
   failed: number;
 }
 
@@ -800,6 +1510,7 @@ export interface GapFillFailure {
 export interface GapFillResult {
   quotedTweetsFilled: number;
   textExpanded: number;
+  articlesEnriched: number;
   bookmarkedAtRepaired: number;
   bookmarkedAtMissing: number;
   failed: number;
@@ -807,21 +1518,80 @@ export interface GapFillResult {
   total: number;
 }
 
-export async function syncGaps(options?: {
+type TweetFetcher = (tweetId: string) => Promise<TweetFetchResult>;
+
+export interface SyncGapsOptions {
   onProgress?: (progress: GapFillProgress) => void;
   delayMs?: number;
-}): Promise<GapFillResult> {
-  const delayMs = options?.delayMs ?? 300;
+  /** Browser id (e.g. 'chrome', 'firefox') for cookie extraction. */
+  browser?: string;
+  chromeUserDataDir?: string;
+  chromeProfileDirectory?: string;
+  firefoxProfileDir?: string;
+  /** Direct csrf token override; skips cookie extraction. */
+  csrfToken?: string;
+  /** Direct cookie header override; skips cookie extraction. */
+  cookieHeader?: string;
+  /**
+   * Injected fetcher, used by tests. Production code should not set this —
+   * when omitted, gap-fill resolves cookies and uses TweetResultByRestId with
+   * syndication as a fallback.
+   */
+  tweetFetcher?: TweetFetcher;
+}
+
+function resolveGapFillCookies(options: SyncGapsOptions): { csrfToken?: string; cookieHeader?: string } {
+  if (options.csrfToken) {
+    return { csrfToken: options.csrfToken, cookieHeader: options.cookieHeader };
+  }
+  try {
+    const config = loadChromeSessionConfig({ browserId: options.browser });
+    if (config.browser.cookieBackend === 'firefox') {
+      const cookies = extractFirefoxXCookies(options.firefoxProfileDir);
+      return { csrfToken: cookies.csrfToken, cookieHeader: cookies.cookieHeader };
+    }
+    const chromeDir = options.chromeUserDataDir ?? config.chromeUserDataDir;
+    const chromeProfile = options.chromeProfileDirectory ?? config.chromeProfileDirectory;
+    const cookies = extractChromeXCookies(chromeDir, chromeProfile, config.browser);
+    return { csrfToken: cookies.csrfToken, cookieHeader: cookies.cookieHeader };
+  } catch {
+    // No cookies available (e.g. no browser install) — gap-fill degrades to
+    // syndication-only, which still backfills quoted-tweet metadata but cannot
+    // expand truncated note_tweets.
+    return {};
+  }
+}
+
+export async function syncGaps(options: SyncGapsOptions = {}): Promise<GapFillResult> {
+  const delayMs = options.delayMs ?? 300;
   const cachePath = twitterBookmarksCachePath();
   const loaded = sanitizeRecords(await readJsonLines<BookmarkRecord>(cachePath));
   const records = loaded.records;
 
-  // Gap 1: missing quoted tweets
-  const needsQuotedTweet = records.filter((r) => r.quotedStatusId && !r.quotedTweet);
+  const cookies = options.tweetFetcher ? {} : resolveGapFillCookies(options);
+  const fetcher: TweetFetcher = options.tweetFetcher
+    ?? (async (tweetId) => {
+      if (cookies.csrfToken) {
+        const graphqlResult = await fetchTweetByIdViaGraphQL(tweetId, cookies.csrfToken, cookies.cookieHeader);
+        // Permanent GraphQL outcomes (ok, not_found, empty) are authoritative.
+        // Transient failures (auth drift, rate limit, network) fall through to
+        // syndication so at least quoted-tweet metadata can be backfilled.
+        if (graphqlResult.status === 'ok' || graphqlResult.status === 'not_found' || graphqlResult.status === 'empty') {
+          return graphqlResult;
+        }
+      }
+      return fetchTweetViaSyndication(tweetId);
+    });
+
+  // Gap 1: missing quoted tweets. Skip records where a previous gap-fill run
+  // already tried and failed — otherwise dead tweets get re-fetched forever.
+  const needsQuotedTweet = records.filter((r) => r.quotedStatusId && !r.quotedTweet && !r.quotedTweetFailedAt);
   const quotedIds = new Set(needsQuotedTweet.map((r) => r.quotedStatusId!));
 
-  // Gap 2: potentially truncated text (articles/long notes cut off by legacy.full_text)
-  const maybeTruncated = records.filter((r) => (r.text?.length ?? 0) >= TRUNCATION_THRESHOLD);
+  // Gap 2: potentially truncated text. Skip records we've already attempted
+  // to expand — `textExpandedAt` is set regardless of outcome, so a note_tweet
+  // that's already full-length won't be re-fetched on every run.
+  const maybeTruncated = records.filter((r) => (r.text?.length ?? 0) >= TRUNCATION_THRESHOLD && !r.textExpandedAt);
   const truncatedIds = new Set(maybeTruncated.map((r) => r.tweetId));
 
   // Build lookup indexes for applying results
@@ -852,22 +1622,20 @@ export async function syncGaps(options?: {
   // Fetch and apply incrementally
   for (let i = 0; i < allFetchIds.length; i++) {
     const tweetId = allFetchIds[i];
+    const now = new Date().toISOString();
     let snapshot: QuotedTweetSnapshot | null = null;
+    let resultStatus: TweetFetchResult['status'] = 'error';
+    let resultSource: TweetFetchSource | undefined;
     try {
-      const result = await fetchTweetViaSyndication(tweetId);
+      const result = await fetcher(tweetId);
       snapshot = result.snapshot;
+      resultStatus = result.status;
+      resultSource = result.source;
       if (!snapshot) {
         failed++;
-        const reasons: Record<string, string> = {
-          empty: 'tweet exists but has no text content',
-          not_found: 'deleted or does not exist',
-          forbidden: 'private or suspended account',
-          rate_limited: 'rate limited after 4 retries',
-          server_error: 'X server error after 4 retries',
-        };
         failures.push({
           tweetId,
-          reason: reasons[result.status] ?? result.status,
+          reason: GAP_FILL_FAILURE_REASONS[result.status] ?? result.status,
           url: `https://x.com/_/status/${tweetId}`,
         });
       }
@@ -880,23 +1648,40 @@ export async function syncGaps(options?: {
       });
     }
 
-    // Apply immediately so progress is accurate
-    if (snapshot) {
-      // Quoted tweet gap
-      for (const record of recordsByQuotedId.get(tweetId) ?? []) {
-        if (!record.quotedTweet) {
-          record.quotedTweet = snapshot;
-          dbQuotedUpdates.push({ id: record.id, quotedTweet: snapshot });
-          quotedFetched++;
-        }
+    // A permanent negative result (deleted / forbidden / empty body) should
+    // stop re-trying the same id; transient ones (rate_limited, network) should
+    // not mark the record so the next run can retry.
+    const isPermanentFailure = resultStatus === 'not_found' || resultStatus === 'forbidden' || resultStatus === 'empty';
+
+    // Gap 1 (quoted tweet): syndication snapshots are fine here — they carry
+    // enough metadata (author, media, preview text) to make the quoted tweet
+    // useful in the UI even if a note_tweet body is cut off.
+    for (const record of recordsByQuotedId.get(tweetId) ?? []) {
+      if (snapshot && !record.quotedTweet) {
+        record.quotedTweet = snapshot;
+        dbQuotedUpdates.push({ id: record.id, quotedTweet: snapshot });
+        quotedFetched++;
+      } else if (!snapshot && isPermanentFailure) {
+        record.quotedTweetFailedAt = now;
       }
-      // Truncated text gap
-      for (const record of recordsByTweetId.get(tweetId) ?? []) {
-        if (snapshot.text.length > (record.text?.length ?? 0)) {
-          record.text = snapshot.text;
-          dbTextUpdates.push({ id: record.id, text: snapshot.text });
-          textExpanded++;
-        }
+    }
+
+    // Gap 2 (truncated text): only GraphQL can expose note_tweet bodies, so a
+    // syndication-only `ok` response with the 275-char preview must NOT mark
+    // the record as checked — otherwise a user with expired cookies (or after
+    // X rotates the queryId) permanently locks every long-form tweet into its
+    // truncated form. Mark only when GraphQL settled the question, when we
+    // genuinely expanded the text, or when the tweet is permanently gone.
+    const graphqlSettled = resultSource === 'graphql' && snapshot != null;
+    for (const record of recordsByTweetId.get(tweetId) ?? []) {
+      const didExpand = snapshot != null && snapshot.text.length > (record.text?.length ?? 0);
+      if (didExpand) {
+        record.text = snapshot!.text;
+        dbTextUpdates.push({ id: record.id, text: snapshot!.text });
+        textExpanded++;
+      }
+      if (didExpand || graphqlSettled || isPermanentFailure) {
+        record.textExpandedAt = now;
       }
     }
 
@@ -905,6 +1690,7 @@ export async function syncGaps(options?: {
       total,
       quotedFetched,
       textExpanded,
+      articlesEnriched: 0,
       failed,
     });
 
@@ -921,18 +1707,88 @@ export async function syncGaps(options?: {
   // Find bookmarks missing bookmarkedAt (filled on next sync, not via syndication)
   const bookmarkedAtMissing = records.filter((r) => !r.bookmarkedAt).length;
 
-  // Final persist
+  // Final persist (gaps 1+2)
   await writeJsonLines(cachePath, records);
   if (dbQuotedUpdates.length > 0) await updateQuotedTweets(dbQuotedUpdates);
   if (dbTextUpdates.length > 0) await updateBookmarkText(dbTextUpdates);
 
+  // ── Gap 3: Article enrichment for link-only bookmarks ───────────────────
+  // Bookmarks with < 80 chars of text after stripping URLs are "link-only"
+  // and invisible to search. Fetch the linked article to make them searchable.
+  // Article content goes directly to SQLite (not JSONL) to avoid memory bloat.
+
+  const LINK_ONLY_THRESHOLD = 80;
+  const articleDbUpdates: ArticleUpdate[] = [];
+  let articlesEnriched = 0;
+
+  // Read enriched_at from DB to skip already-enriched bookmarks
+  const enrichedIds = new Set<string>();
+  try {
+    const { openDb } = await import('./db.js');
+    const { twitterBookmarksIndexPath } = await import('./paths.js');
+    const db = await openDb(twitterBookmarksIndexPath());
+    try {
+      const rows = db.exec('SELECT id FROM bookmarks WHERE enriched_at IS NOT NULL');
+      for (const row of rows[0]?.values ?? []) enrichedIds.add(row[0] as string);
+    } finally { db.close(); }
+  } catch { /* DB may not exist yet */ }
+
+  // Filter to link-only bookmarks not yet enriched
+  const textWithoutUrls = (text: string) => text.replace(/https?:\/\/\S+/g, '').trim();
+  const needsEnrichment = records.filter((r) => {
+    if (enrichedIds.has(r.id)) return false;
+    if (!r.links?.length) return false;
+    return textWithoutUrls(r.text ?? '').length < LINK_ONLY_THRESHOLD;
+  });
+
+  const articleTotal = Math.min(needsEnrichment.length, 50); // cap per run
+  for (let i = 0; i < articleTotal; i++) {
+    const record = needsEnrichment[i];
+    // Find the first non-twitter link
+    let targetUrl: string | null = null;
+    for (const link of record.links ?? []) {
+      const resolved = link.includes('t.co/') ? await resolveTcoLink(link) : link;
+      if (resolved) { targetUrl = resolved; break; }
+    }
+
+    if (targetUrl) {
+      const article = await fetchArticle(targetUrl);
+      if (article && article.text.length >= 50) {
+        articleDbUpdates.push({
+          id: record.id,
+          articleTitle: article.title,
+          articleText: article.text,
+          articleSite: article.siteName,
+        });
+        articlesEnriched++;
+      }
+    }
+
+    options?.onProgress?.({
+      done: allFetchIds.length + i + 1,
+      total: allFetchIds.length + articleTotal,
+      quotedFetched,
+      textExpanded,
+      articlesEnriched,
+      failed,
+    });
+
+    // Rate limit: 500ms between fetches
+    if (i < articleTotal - 1) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  if (articleDbUpdates.length > 0) await updateArticleContent(articleDbUpdates);
+
   return {
     quotedTweetsFilled: quotedFetched,
     textExpanded,
+    articlesEnriched,
     bookmarkedAtRepaired: loaded.repaired,
     bookmarkedAtMissing,
     failed,
     failures,
-    total,
+    total: allFetchIds.length + articleTotal,
   };
 }

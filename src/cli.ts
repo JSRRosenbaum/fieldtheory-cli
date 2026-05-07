@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { syncTwitterBookmarks } from './bookmarks.js';
 import { getBookmarkStatusView, formatBookmarkStatus } from './bookmarks-service.js';
 import { runTwitterOAuthFlow } from './xauth.js';
-import { syncBookmarksGraphQL, syncGaps } from './graphql-bookmarks.js';
-import type { SyncProgress, GapFillProgress } from './graphql-bookmarks.js';
+import { syncBookmarksGraphQL, syncGaps, syncBookmarkFolders } from './graphql-bookmarks.js';
+import type { SyncProgress, GapFillProgress, FolderSyncProgress } from './graphql-bookmarks.js';
+import type { BookmarkFolder } from './types.js';
 import { fetchBookmarkMediaBatch } from './bookmark-media.js';
 import {
   buildIndex,
@@ -15,6 +16,7 @@ import {
   getCategoryCounts,
   sampleByCategory,
   getDomainCounts,
+  getFolderCounts,
   listBookmarks,
   getBookmarkById,
 } from './bookmarks-db.js';
@@ -23,6 +25,7 @@ import { classifyWithLlm, classifyDomainsWithLlm } from './bookmark-classify-llm
 import { resolveEngine, detectAvailableEngines } from './engine.js';
 import { loadPreferences, savePreferences } from './preferences.js';
 import { compileMd } from './md.js';
+import { cleanWikiFences } from './md-fence.js';
 import { askMd } from './md-ask.js';
 import { lintMd, fixLintIssues } from './md-lint.js';
 import { exportBookmarks } from './md-export.js';
@@ -174,6 +177,20 @@ function showCachedUpdateNotice(): void {
 // ── What's new ────────────────────────────────────────────────────────────
 
 const WHATS_NEW: Record<string, string[]> = {
+  '1.3.9': [
+    'ft sync now captures full long-form note_tweets (Karpathy-style threads) instead of 275-char previews',
+    'ft sync --gaps backfills existing truncated note_tweets via an authenticated GraphQL path',
+    'ft sync --gaps is now idempotent \u2014 second runs print "No gaps found" instead of re-fetching forever',
+  ],
+  '1.3.5': [
+    'ft sync --folders \u2014 sync X bookmark folder tags (read-only mirror)',
+    'ft sync --folder <name> \u2014 sync a single folder by name',
+    'ft list --folder <name> \u2014 filter bookmarks by folder',
+    'ft folders \u2014 show folder distribution',
+    'Security: SSRF fix in article enrichment (redirect chains now validated per hop)',
+    'Durability: writes are now crash-safe against power loss (fsync)',
+    'ft search handles punctuation like foo(bar) without FTS errors',
+  ],
   '1.2.2': [
     'ft sync --gaps \u2014 backfill missing quoted tweets and expand truncated articles',
     'Quoted tweet content and full article text now captured automatically during sync',
@@ -275,6 +292,12 @@ export async function showDashboard(): Promise<void> {
   Run: ft sync
 `);
   }
+
+  // The no-args path bypasses Commander, so the postAction update-check
+  // hook never fires here. Call it directly — same 5s network timeout,
+  // 24h cache debounce, and outer try/catch that the subcommand path
+  // already tolerates, so brittleness is bounded to existing behavior.
+  await checkForUpdate();
 }
 
 function timeAgo(dateStr: string): string {
@@ -299,7 +322,7 @@ function showSyncWelcome(): void {
   Browser ids: ${browsers}
   Use --browser <name> to choose.
   Default auto-detect prefers installed Chrome-family browsers.
-  Firefox cookie extraction currently works on macOS and Linux.
+  Firefox on Windows requires Node.js 22.5+ or sqlite3 on PATH.
 `);
 }
 
@@ -335,6 +358,51 @@ function requireIndex(): boolean {
   return true;
 }
 
+/**
+ * Strip control characters and ANSI escape sequences from user-controlled
+ * strings before printing them. Folder names come from X — in principle
+ * the user controls them, but if their account is compromised an attacker
+ * could set a folder name that wipes the terminal or injects escape codes.
+ * Replacement character keeps lengths roughly stable for padding.
+ */
+export function sanitizeForDisplay(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+}
+
+export function formatFolderMirrorStats(stats: { added: number; tagged: number; untagged: number; unchanged: number }): string {
+  const parts: string[] = [];
+  if (stats.added > 0) parts.push(`${stats.added} new`);
+  if (stats.tagged > 0) parts.push(`${stats.tagged} tagged`);
+  if (stats.untagged > 0) parts.push(`${stats.untagged} removed`);
+  if (stats.unchanged > 0) parts.push(`${stats.unchanged} unchanged`);
+  return parts.length > 0 ? parts.join(', ') : 'no changes';
+}
+
+/**
+ * Resolve a folder query to a specific folder, case-insensitive.
+ * Priority: exact match > unambiguous prefix. Ambiguity/no-match throws.
+ * Trims whitespace on both sides so `"  Coding  "` matches `"Coding"`.
+ */
+export function resolveFolder(folders: BookmarkFolder[], query: string): BookmarkFolder {
+  const lower = query.trim().toLowerCase();
+  const exact = folders.find((f) => f.name.trim().toLowerCase() === lower);
+  if (exact) return exact;
+  const prefix = folders.filter((f) => f.name.trim().toLowerCase().startsWith(lower));
+  if (prefix.length === 1) return prefix[0];
+  if (prefix.length > 1) {
+    throw new Error(
+      `Multiple folders match "${query}": ${prefix.map((f) => f.name).join(', ')}. Be more specific.`
+    );
+  }
+  const available = folders.map((f) => f.name).join(', ') || '(none)';
+  throw new Error(`No folder matches "${query}". Available: ${available}`);
+}
+
+/** Per-invocation LLM engine override (bypasses saved default, fails fast). */
+export function engineOption(): Option {
+  return new Option('--engine <name>', 'Override the LLM engine for this run (e.g. claude, codex)');
+}
+
 /** Wrap an async action with graceful error handling. */
 function safe(fn: (...args: any[]) => Promise<void>): (...args: any[]) => Promise<void> {
   return async (...args: any[]) => {
@@ -365,8 +433,8 @@ export function buildCli() {
     return idx.newRecords;
   }
 
-  async function classifyNew(): Promise<void> {
-    const engine = await resolveEngine();
+  async function classifyNew(override?: string): Promise<void> {
+    const engine = await resolveEngine({ override });
 
     const start = Date.now();
     process.stderr.write('  Classifying new bookmarks (categories)...\n');
@@ -401,7 +469,7 @@ export function buildCli() {
   program
     .name('ft')
     .description('Self-custody for your X/Twitter bookmarks. Sync, search, classify, and explore locally.')
-    .version('1.2.2')
+    .version(getLocalVersion())
     .showHelpAfterError()
     .hook('preAction', () => {
       console.log(logo());
@@ -416,7 +484,7 @@ export function buildCli() {
     .option('--api', 'Use OAuth v2 API instead of Chrome session', false)
     .option('--rebuild', 'Full re-crawl of all bookmarks', false)
     .option('--continue', 'Resume a previous sync that was interrupted or hit the page limit', false)
-    .option('--gaps', 'Backfill missing data (quoted tweets, truncated articles)', false)
+    .option('--gaps', 'Backfill missing data (quoted tweets, truncated articles, linked article content)', false)
     .option('--yes', 'Skip confirmation prompts', false)
     .option('--classify', 'Classify new bookmarks with LLM after syncing', false)
     .option('--max-pages <n>', 'Max pages to fetch (default: unlimited)', (v: string) => Number(v))
@@ -428,12 +496,20 @@ export function buildCli() {
     .option('--chrome-user-data-dir <path>', 'Chrome-family user-data directory')
     .option('--chrome-profile-directory <name>', 'Chrome-family profile name')
     .option('--firefox-profile-dir <path>', 'Firefox profile directory')
+    .option('--folders', 'Also sync bookmark folder tags (mirrors X\u2019s current folder state)', false)
+    .option('--folder <name>', 'Sync only this folder (case-insensitive, supports unambiguous prefix)')
+    .addOption(engineOption())
     .action(async (options) => {
       const firstRun = isFirstRun();
       if (firstRun) showSyncWelcome();
       ensureDataDir();
 
       try {
+        const engineOverride = options.engine ? String(options.engine) : undefined;
+        if (options.classify && engineOverride) {
+          await resolveEngine({ override: engineOverride });
+        }
+
         const mutuallyExclusive = [options.rebuild, options.continue, options.gaps].filter(Boolean).length;
         if (mutuallyExclusive > 1) {
           console.error('  Error: --rebuild, --continue, and --gaps cannot be used together.');
@@ -441,19 +517,61 @@ export function buildCli() {
           return;
         }
 
+        // Folder flags: --folders (all) and --folder <name> (one) are mutually exclusive.
+        const folderAll = Boolean(options.folders);
+        const folderName = options.folder ? String(options.folder) : undefined;
+        if (folderAll && folderName) {
+          console.error('  Error: --folders and --folder cannot be used together. Pick one.');
+          process.exitCode = 1;
+          return;
+        }
+        const folderMode: 'off' | 'all' | 'one' = folderName ? 'one' : folderAll ? 'all' : 'off';
+        if (folderMode !== 'off' && options.api) {
+          console.error('  Error: Folder sync requires browser session (GraphQL). Remove --api.');
+          process.exitCode = 1;
+          return;
+        }
+        if (folderMode !== 'off' && options.gaps) {
+          console.error('  Error: --folders/--folder cannot be combined with --gaps. Run them separately.');
+          process.exitCode = 1;
+          return;
+        }
+
         // ── gaps mode: backfill missing data for existing bookmarks ──
         if (options.gaps) {
           const startTime = Date.now();
-          process.stderr.write('  Filling gaps (quoted tweets, truncated text)...\n');
-          let lastProgress: GapFillProgress = { done: 0, total: 0, quotedFetched: 0, textExpanded: 0, failed: 0 };
+          process.stderr.write('  Filling gaps (quoted tweets, truncated text, articles)...\n');
+          let lastProgress: GapFillProgress = { done: 0, total: 0, quotedFetched: 0, textExpanded: 0, articlesEnriched: 0, failed: 0 };
           const spinner = createSpinner(() => {
             const p = lastProgress;
             const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
             const elapsed = Math.round((Date.now() - startTime) / 1000);
-            return `${p.done}/${p.total} (${pct}%) \u2502 ${p.quotedFetched} quoted \u2502 ${p.textExpanded} expanded \u2502 ${p.failed} failed \u2502 ${elapsed}s`;
+            const parts = [`${p.done}/${p.total} (${pct}%)`];
+            if (p.quotedFetched) parts.push(`${p.quotedFetched} quoted`);
+            if (p.textExpanded) parts.push(`${p.textExpanded} expanded`);
+            if (p.articlesEnriched) parts.push(`${p.articlesEnriched} articles`);
+            if (p.failed) parts.push(`${p.failed} failed`);
+            parts.push(`${elapsed}s`);
+            return parts.join(' \u2502 ');
           });
+          // Parse --cookies <ct0> [auth_token] — variadic, gives us an array
+          let gapCsrfToken: string | undefined;
+          let gapCookieHeader: string | undefined;
+          if (options.cookies && Array.isArray(options.cookies) && options.cookies.length > 0) {
+            gapCsrfToken = String(options.cookies[0]);
+            const authToken = options.cookies.length > 1 ? String(options.cookies[1]) : undefined;
+            const parts = [`ct0=${gapCsrfToken}`];
+            if (authToken) parts.push(`auth_token=${authToken}`);
+            gapCookieHeader = parts.join('; ');
+          }
           const result = await runWithSpinner(spinner, () => syncGaps({
             delayMs: Number(options.delayMs) || 300,
+            browser: options.browser ? String(options.browser) : undefined,
+            chromeUserDataDir: options.chromeUserDataDir ? String(options.chromeUserDataDir) : undefined,
+            chromeProfileDirectory: options.chromeProfileDirectory ? String(options.chromeProfileDirectory) : undefined,
+            firefoxProfileDir: options.firefoxProfileDir ? String(options.firefoxProfileDir) : undefined,
+            csrfToken: gapCsrfToken,
+            cookieHeader: gapCookieHeader,
             onProgress: (progress: GapFillProgress) => {
               lastProgress = progress;
               spinner.update();
@@ -464,6 +582,7 @@ export function buildCli() {
           } else {
             if (result.quotedTweetsFilled > 0) console.log(`  \u2713 ${result.quotedTweetsFilled} quoted tweets filled`);
             if (result.textExpanded > 0) console.log(`  \u2713 ${result.textExpanded} truncated texts expanded`);
+            if (result.articlesEnriched > 0) console.log(`  \u2713 ${result.articlesEnriched} linked articles enriched`);
             if (result.bookmarkedAtRepaired > 0) {
               console.log(`  \u2713 ${result.bookmarkedAtRepaired} invalid bookmark dates cleared`);
               await rebuildIndex();
@@ -475,7 +594,7 @@ export function buildCli() {
               for (const f of result.failures) {
                 byReason[f.reason] = (byReason[f.reason] ?? 0) + 1;
               }
-              fs.writeFileSync(logPath, JSON.stringify({ failures: result.failures, summary: byReason }, null, 2));
+              fs.writeFileSync(logPath, JSON.stringify({ failures: result.failures, summary: byReason }, null, 2), { mode: 0o600 });
 
               console.log(`  ${result.failed} unavailable:`);
               for (const [reason, count] of Object.entries(byReason)) {
@@ -527,7 +646,7 @@ export function buildCli() {
           warnIfEmpty(result.totalBookmarks);
           const newCount = await rebuildIndex();
           if (options.classify && newCount > 0) {
-            await classifyNew();
+            await classifyNew(engineOverride);
           }
         } else {
           const startTime = Date.now();
@@ -603,11 +722,73 @@ export function buildCli() {
 
           warnIfEmpty(result.totalBookmarks);
 
+          // ── Folder sync (runs after main timeline when --folders is passed) ──
+          if (folderMode !== 'off') {
+            try {
+              process.stderr.write(`\n  Syncing bookmark folders...\n`);
+              const folderResult = await syncBookmarkFolders({
+                csrfToken,
+                cookieHeader,
+                browser: options.browser ? String(options.browser) : undefined,
+                chromeUserDataDir: options.chromeUserDataDir ? String(options.chromeUserDataDir) : undefined,
+                chromeProfileDirectory: options.chromeProfileDirectory ? String(options.chromeProfileDirectory) : undefined,
+                firefoxProfileDir: options.firefoxProfileDir ? String(options.firefoxProfileDir) : undefined,
+                delayMs: Number(options.delayMs) || 600,
+                onlyFolderName: folderMode === 'one' ? folderName : undefined,
+                onProgress: (status: FolderSyncProgress) => {
+                  if (status.phase === 'walking' && status.folder) {
+                    process.stderr.write(`  \u2192 ${sanitizeForDisplay(status.folder.name)}...\n`);
+                  }
+                },
+              });
+
+              // Summary output — one line per folder that we actually walked
+              const synced = folderResult.perFolder.filter((f) => f.stats);
+              if (synced.length > 0) {
+                console.log('');
+                for (const { folder, stats } of synced) {
+                  if (!stats) continue;
+                  const safeName = sanitizeForDisplay(folder.name);
+                  console.log(`  \u2713 ${safeName.padEnd(24)}  ${formatFolderMirrorStats(stats)}`);
+                }
+              }
+
+              if (folderResult.skippedFolders.length > 0) {
+                console.log('');
+                for (const { folder, reason } of folderResult.skippedFolders) {
+                  console.log(`  \u26a0 Skipped ${sanitizeForDisplay(folder.name)}: ${reason}`);
+                }
+                const retryCmd = folderMode === 'one' ? `ft sync --folder "${folderName}"` : `ft sync --folders`;
+                console.log(`  Re-run \`${retryCmd}\` to retry.`);
+              }
+
+              if (folderResult.orphanFoldersCleared.length > 0) {
+                const total = folderResult.orphanFoldersCleared.reduce((a, b) => a + b.recordsAffected, 0);
+                console.log(`\n  \u2713 Cleaned up ${total} tags from ${folderResult.orphanFoldersCleared.length} deleted folder(s).`);
+              }
+
+              console.log('');
+            } catch (err) {
+              console.error(`\n  Folder sync error: ${(err as Error).message}\n`);
+              // Continue — main sync already succeeded, folders are bonus
+            }
+          }
+
           const newCount = await rebuildIndex();
           if (options.classify && newCount > 0) {
-            await classifyNew();
+            await classifyNew(engineOverride);
           }
         }
+
+        // Opportunistic wiki hygiene: if previous `ft wiki` runs left fenced
+        // pages on disk, quietly fix them. Silent when clean; one-line summary
+        // when it repaired something.
+        try {
+          const fence = await cleanWikiFences();
+          if (fence.fixed > 0) {
+            console.log(`  ✓ Tidied ${fence.fixed} wiki page${fence.fixed === 1 ? '' : 's'} with leftover code fences`);
+          }
+        } catch { /* best effort — never fail sync on hygiene */ }
 
         if (firstRun) {
           console.log(`\n  Next steps:`);
@@ -678,11 +859,28 @@ export function buildCli() {
     .option('--before <date>', 'Posted before (YYYY-MM-DD)')
     .option('--category <category>', 'Filter by category')
     .option('--domain <domain>', 'Filter by domain')
+    .option('--folder <name>', 'Filter by X bookmark folder name (exact or unambiguous prefix)')
     .option('--limit <n>', 'Max results', (v: string) => Number(v), 30)
     .option('--offset <n>', 'Offset into results', (v: string) => Number(v), 0)
     .option('--json', 'JSON output')
     .action(safe(async (options) => {
       if (!requireIndex()) return;
+
+      // Resolve --folder to an exact name via the same exact-then-prefix rules
+      // that `ft sync --folder` uses, so both flags behave identically.
+      let resolvedFolder: string | undefined;
+      if (options.folder) {
+        const { counts } = await getFolderCounts();
+        const names = Object.keys(counts);
+        if (names.length === 0) {
+          console.error(`  No folder data in local cache. Run: ft sync --folders`);
+          process.exitCode = 1;
+          return;
+        }
+        const stubFolders: BookmarkFolder[] = names.map((name) => ({ id: name, name }));
+        resolvedFolder = resolveFolder(stubFolders, String(options.folder)).name;
+      }
+
       const items = await listBookmarks({
         query: options.query ? String(options.query) : undefined,
         author: options.author ? String(options.author) : undefined,
@@ -690,6 +888,7 @@ export function buildCli() {
         before: options.before ? String(options.before) : undefined,
         category: options.category ? String(options.category) : undefined,
         domain: options.domain ? String(options.domain) : undefined,
+        folder: resolvedFolder,
         limit: Number(options.limit) || 30,
         offset: Number(options.offset) || 0,
       });
@@ -767,24 +966,28 @@ export function buildCli() {
     .command('classify')
     .description('Classify bookmarks by category and domain using LLM (requires claude or codex CLI)')
     .option('--regex', 'Use simple regex classification instead of LLM')
+    .option('--limit <n>', 'Only classify up to N bookmarks (useful for testing)', (v: string) => Number(v))
+    .addOption(engineOption())
     .action(safe(async (options) => {
       if (!requireData()) return;
       if (options.regex) {
         process.stderr.write('Classifying bookmarks (regex)...\n');
         const result = await classifyAndRebuild();
-        console.log(`Indexed ${result.recordCount} bookmarks \u2192 ${result.dbPath}`);
+        console.log(`Indexed ${result.recordCount} bookmarks → ${result.dbPath}`);
         console.log(formatClassificationSummary(result.summary));
       } else {
-        const engine = await resolveEngine();
+        const engine = await resolveEngine({ override: options.engine ? String(options.engine) : undefined });
+        const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
 
         let catStart = Date.now();
         process.stderr.write('Classifying categories with LLM (batches of 50, ~2 min per batch)...\n');
         const catResult = await classifyWithLlm({
           engine,
+          limit,
           onBatch: (done: number, total: number) => {
             const pct = total > 0 ? Math.round((done / total) * 100) : 0;
             const elapsed = Math.round((Date.now() - catStart) / 1000);
-            process.stderr.write(`  Categories: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
+            process.stderr.write(`  Categories: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
           },
         });
         console.log(`\nEngine: ${catResult.engine}`);
@@ -795,10 +998,11 @@ export function buildCli() {
         const domResult = await classifyDomainsWithLlm({
           engine,
           all: false,
+          limit,
           onBatch: (done: number, total: number) => {
             const pct = total > 0 ? Math.round((done / total) * 100) : 0;
             const elapsed = Math.round((Date.now() - domStart) / 1000);
-            process.stderr.write(`  Domains: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
+            process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
           },
         });
         console.log(`\nDomains: ${domResult.classified}/${domResult.totalUnclassified} classified`);
@@ -811,18 +1015,22 @@ export function buildCli() {
     .command('classify-domains')
     .description('Classify bookmarks by subject domain using LLM (ai, finance, etc.)')
     .option('--all', 'Re-classify all bookmarks, not just missing')
+    .option('--limit <n>', 'Only classify up to N bookmarks (useful for testing)', (v: string) => Number(v))
+    .addOption(engineOption())
     .action(safe(async (options) => {
       if (!requireData()) return;
-      const engine = await resolveEngine();
+      const engine = await resolveEngine({ override: options.engine ? String(options.engine) : undefined });
+      const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : undefined;
       const start = Date.now();
       process.stderr.write('Classifying bookmark domains with LLM (batches of 50, ~2 min per batch)...\n');
       const result = await classifyDomainsWithLlm({
         engine,
         all: options.all ?? false,
+        limit,
         onBatch: (done: number, total: number) => {
           const pct = total > 0 ? Math.round((done / total) * 100) : 0;
           const elapsed = Math.round((Date.now() - start) / 1000);
-          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
+          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) │ ${elapsed}s elapsed\n`);
         },
       });
       console.log(`\nDomains: ${result.classified}/${result.totalUnclassified} classified`);
@@ -926,6 +1134,32 @@ export function buildCli() {
         const pct = ((count / total) * 100).toFixed(1);
         console.log(`  ${dom.padEnd(20)} ${String(count).padStart(5)}  (${pct}%)`);
       }
+    }));
+
+  // ── folders ─────────────────────────────────────────────────────────────
+
+  program
+    .command('folders')
+    .description('Show X bookmark folder distribution (local counts)')
+    .action(safe(async () => {
+      if (!requireIndex()) return;
+      const { counts, untagged } = await getFolderCounts();
+      if (Object.keys(counts).length === 0) {
+        console.log('  No folder data. Run: ft sync --folders');
+        return;
+      }
+      const tagged = Object.values(counts).reduce((a, b) => a + b, 0);
+      const total = tagged + untagged;
+      const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+      for (const [name, count] of sorted) {
+        const pct = total > 0 ? ((count / total) * 100).toFixed(1) : '0.0';
+        console.log(`  ${sanitizeForDisplay(name).padEnd(24)} ${String(count).padStart(5)}  (${pct}%)`);
+      }
+      if (untagged > 0) {
+        const pct = total > 0 ? ((untagged / total) * 100).toFixed(1) : '0.0';
+        console.log(`  ${'(untagged)'.padEnd(24)} ${String(untagged).padStart(5)}  (${pct}%)`);
+      }
+      console.log(`\n  Total: ${total} bookmarks, ${Object.keys(counts).length} folder(s)`);
     }));
 
   // ── index ───────────────────────────────────────────────────────────────
@@ -1037,28 +1271,57 @@ export function buildCli() {
 
   program
     .command('wiki')
-    .description('Compile Karpathy-style markdown wiki from bookmarks')
+    .description('Compile Karpathy-style markdown wiki from bookmarks (requires claude or codex CLI on PATH)')
     .option('--full', 'Recompile all pages (ignore incremental cache)')
+    .option('--clean', 'Strip leftover LLM code fences from existing wiki pages (no compile)')
+    .addOption(engineOption())
     .action(safe(async (options) => {
       if (!requireIndex()) return;
-      const start = Date.now();
-      let lastLine = '';
-      const spinner = createSpinner(() => lastLine);
-      const result = await compileMd({
-        full: options.full,
-        onProgress: (s) => {
-          lastLine = s;
-          spinner.update();
-        },
-      });
-      spinner.stop();
-      const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-      const failed = result.pagesFailed > 0 ? ` failed=${result.pagesFailed}` : '';
-      console.log(`Done (${elapsed}s) — engine=${result.engine} created=${result.pagesCreated} updated=${result.pagesUpdated} skipped=${result.pagesSkipped}${failed} total=${result.totalPages}`);
-      if (result.pagesFailed > 0) {
-        console.log(`\n  ${result.pagesFailed} page(s) failed — re-run ft wiki to retry them.`);
+
+      if (options.clean) {
+        const fence = await cleanWikiFences({ backup: true });
+        if (fence.fixed === 0) {
+          console.log(`  ✓ All ${fence.scanned} wiki pages are clean. Nothing to fix.`);
+          return;
+        }
+        console.log(`  ✓ Tidied ${fence.fixed} of ${fence.scanned} wiki pages`);
+        if (fence.backupDir) {
+          console.log(`  Backups: ${fence.backupDir}`);
+        }
+        console.log('  Fixed files:');
+        for (const f of fence.fixedFiles) console.log(`    ${f}`);
+        return;
       }
-      console.log(`\n  Open in your markdown viewer:\n  ${mdDir()}`);
+
+      const start = Date.now();
+      const onSigint = () => {
+        console.log('\n  Interrupted. Your data is safe — progress has been saved.');
+        console.log('  Run the same command again to pick up where you left off.\n');
+        process.exit(0);
+      };
+      process.once('SIGINT', onSigint);
+      try {
+        const result = await compileMd({
+          full: options.full,
+          engineOverride: options.engine ? String(options.engine) : undefined,
+          onProgress: (s) => process.stderr.write(s + '\n'),
+        });
+        const elapsed = ((Date.now() - start) / 1000).toFixed(1);
+        const failed = result.pagesFailed > 0 ? ` failed=${result.pagesFailed}` : '';
+        if (result.aborted) {
+          console.log(`Aborted (${elapsed}s) — engine=${result.engine} created=${result.pagesCreated} updated=${result.pagesUpdated}${failed}`);
+          console.log(`\n  Too many consecutive failures. Check that \`${result.engine}\` is authenticated and not rate-limited, then rerun \`ft wiki\`.`);
+          process.exitCode = 1;
+        } else {
+          console.log(`Done (${elapsed}s) — engine=${result.engine} created=${result.pagesCreated} updated=${result.pagesUpdated} skipped=${result.pagesSkipped}${failed} total=${result.totalPages}`);
+          if (result.pagesFailed > 0) {
+            console.log(`\n  ${result.pagesFailed} page(s) failed — re-run ft wiki to retry them.`);
+          }
+        }
+        console.log(`\n  Open in your markdown viewer:\n  ${mdDir()}`);
+      } finally {
+        process.removeListener('SIGINT', onSigint);
+      }
     }));
 
   // ── ft ask ── Q&A against the knowledge base ──────────────────────────
@@ -1187,7 +1450,7 @@ export function buildCli() {
 
   const bookmarksAlias = program.command('bookmarks').description('(alias) Bookmark commands').helpOption(false);
   for (const cmd of ['sync', 'search', 'list', 'show', 'stats', 'viz', 'classify', 'classify-domains',
-    'categories', 'domains', 'model', 'index', 'auth', 'status', 'path', 'sample', 'fetch-media']) {
+    'categories', 'domains', 'folders', 'model', 'index', 'auth', 'status', 'path', 'sample', 'fetch-media']) {
     bookmarksAlias.command(cmd).description(`Alias for: ft ${cmd}`).allowUnknownOption(true)
       .action(async () => {
         const args = ['node', 'ft', cmd, ...process.argv.slice(4)];

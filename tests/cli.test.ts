@@ -1,6 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareVersions, runWithSpinner } from '../src/cli.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { compareVersions, runWithSpinner, buildCli } from '../src/cli.js';
+
+test('showDashboard: prints update notice when cache is newer than local', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-dashboard-'));
+  const origEnv = process.env.FT_DATA_DIR;
+  process.env.FT_DATA_DIR = tmpDir;
+
+  // Fresh cache file with an absurdly high version — exercises the cache-hit
+  // path (no network), and guarantees the notice regardless of local version.
+  fs.writeFileSync(path.join(tmpDir, '.update-check'), '99.99.99');
+
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: any[]) => { logs.push(args.map(String).join(' ')); };
+
+  try {
+    const { showDashboard } = await import('../src/cli.js');
+    await showDashboard();
+  } finally {
+    console.log = origLog;
+    process.env.FT_DATA_DIR = origEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const joined = logs.join('\n');
+  assert.ok(
+    joined.includes('Update available') && joined.includes('99.99.99'),
+    `expected update notice mentioning the cached 99.99.99 version; got:\n${joined}`,
+  );
+});
+
+test('ft wiki: --engine option is registered', () => {
+  const program = buildCli();
+  const wikiCmd = program.commands.find((c: any) => c.name() === 'wiki');
+  assert.ok(wikiCmd, 'wiki command should be registered');
+  const opts = wikiCmd.options.map((o: any) => o.long);
+  assert.ok(opts.includes('--engine'), `expected --engine among ${opts.join(', ')}`);
+});
+
+test('ft wiki: description mentions engine prerequisite', () => {
+  const program = buildCli();
+  const wikiCmd = program.commands.find((c: any) => c.name() === 'wiki');
+  assert.ok(wikiCmd);
+  const desc = wikiCmd.description().toLowerCase();
+  assert.ok(desc.includes('claude') && desc.includes('codex'));
+});
 
 test('compareVersions: equal versions return 0', () => {
   assert.equal(compareVersions('1.2.3', '1.2.3'), 0);

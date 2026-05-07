@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { buildIndex, searchBookmarks, getStats, formatSearchResults, getBookmarkById } from '../src/bookmarks-db.js';
+import { buildIndex, searchBookmarks, getStats, formatSearchResults, getBookmarkById, sanitizeFtsQuery, getCategoryCounts, sampleByCategory } from '../src/bookmarks-db.js';
 import { openDb, saveDb } from '../src/db.js';
 import { twitterBookmarksIndexPath } from '../src/paths.js';
 
@@ -13,9 +13,9 @@ const FIXTURES = [
   { id: '3', tweetId: '3', url: 'https://x.com/alice/status/3', text: 'Deep learning models need massive compute', authorHandle: 'alice', authorName: 'Alice Smith', syncedAt: '2026-03-01T00:00:00Z', postedAt: '2026-03-01T12:00:00Z', language: 'en', engagement: { likeCount: 200, repostCount: 30 }, mediaObjects: [{ type: 'photo', url: 'https://img.com/1.jpg' }], links: [], tags: [], ingestedVia: 'graphql' },
 ];
 
-async function withIsolatedDataDir(fn: () => Promise<void>): Promise<void> {
+async function withIsolatedDataDir(fn: () => Promise<void>, fixtures: any[] = FIXTURES): Promise<void> {
   const dir = await mkdtemp(path.join(tmpdir(), 'ft-test-'));
-  const jsonl = FIXTURES.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  const jsonl = fixtures.map((r) => JSON.stringify(r)).join('\n') + '\n';
   await writeFile(path.join(dir, 'bookmarks.jsonl'), jsonl);
 
   const saved = process.env.FT_DATA_DIR;
@@ -130,6 +130,92 @@ test('getStats returns correct aggregate data', async () => {
   });
 });
 
+// Regression: buildIndex writes primary_category='unclassified' as a
+// placeholder for bookmarks that haven't been classified. getCategoryCounts
+// must NOT surface that placeholder — if it does, ft wiki's scan phase
+// queues an "unclassified" page whose sample set is always empty (the
+// sampler reads the `categories` column, which is NULL on unclassified
+// rows) and burns the LLM timeout on every compile. See
+// claude/fix-claude-auth-errors-at0Oi.
+test('getCategoryCounts excludes unclassified placeholder', async () => {
+  await withIsolatedDataDir(async () => {
+    await buildIndex();
+
+    // Fresh index: every row is primary_category='unclassified', categories=NULL.
+    const counts = await getCategoryCounts();
+    assert.ok(!('unclassified' in counts),
+      `getCategoryCounts should not return 'unclassified', got keys: ${JSON.stringify(Object.keys(counts))}`);
+
+    // Sanity: unclassified sampling is still empty (consistent with the
+    // column-mismatch we're working around, not something this fix changes).
+    const samples = await sampleByCategory('unclassified', 50);
+    assert.equal(samples.length, 0);
+  });
+});
+
+test('getCategoryCounts still returns real categories alongside the exclusion', async () => {
+  await withIsolatedDataDir(async () => {
+    await buildIndex();
+
+    // Classify two rows as 'tool' and leave the third as unclassified.
+    const dbPath = twitterBookmarksIndexPath();
+    const db = await openDb(dbPath);
+    try {
+      db.run(
+        `UPDATE bookmarks SET categories = ?, primary_category = ? WHERE id IN ('1', '2')`,
+        ['tool', 'tool'],
+      );
+      saveDb(db, dbPath);
+    } finally {
+      db.close();
+    }
+
+    const counts = await getCategoryCounts();
+    assert.equal(counts['tool'], 2, 'real category should be present');
+    assert.ok(!('unclassified' in counts), 'unclassified placeholder should still be excluded');
+  });
+});
+
+test('getStats returns chronological date range for legacy Twitter timestamps', async () => {
+  const fixtures = [
+    {
+      id: 'old',
+      tweetId: '10',
+      url: 'https://x.com/old/status/10',
+      text: 'Old tweet',
+      authorHandle: 'old',
+      authorName: 'Old',
+      syncedAt: '2026-04-01T00:00:00Z',
+      postedAt: 'Fri Apr 03 12:00:00 +0000 2020',
+      mediaObjects: [],
+      links: [],
+      tags: [],
+      ingestedVia: 'graphql',
+    },
+    {
+      id: 'new',
+      tweetId: '20',
+      url: 'https://x.com/new/status/20',
+      text: 'New tweet',
+      authorHandle: 'new',
+      authorName: 'New',
+      syncedAt: '2026-04-01T00:00:00Z',
+      postedAt: 'Wed Apr 08 06:30:15 +0000 2026',
+      mediaObjects: [],
+      links: [],
+      tags: [],
+      ingestedVia: 'graphql',
+    },
+  ];
+
+  await withIsolatedDataDir(async () => {
+    await buildIndex({ force: true });
+    const stats = await getStats();
+    assert.equal(stats.dateRange.earliest, '2020-04-03');
+    assert.equal(stats.dateRange.latest, '2026-04-08');
+  }, fixtures);
+});
+
 test('formatSearchResults: formats results with author, date, text, url', () => {
   const results = [
     { id: '1', url: 'https://x.com/test/status/1', text: 'Hello world', authorHandle: 'test', authorName: 'Test', postedAt: '2026-01-15T00:00:00Z', score: -1.5 },
@@ -143,4 +229,49 @@ test('formatSearchResults: formats results with author, date, text, url', () => 
 
 test('formatSearchResults: returns message for empty results', () => {
   assert.equal(formatSearchResults([]), 'No results found.');
+});
+
+// ── sanitizeFtsQuery: FTS5 operator handling ──────────────────────────
+
+test('sanitizeFtsQuery: leaves plain queries alone', () => {
+  assert.equal(sanitizeFtsQuery('rust async'), 'rust async');
+  assert.equal(sanitizeFtsQuery('machine learning'), 'machine learning');
+});
+
+test('sanitizeFtsQuery: escapes parentheses (was parse error before)', () => {
+  const result = sanitizeFtsQuery('foo(bar)');
+  assert.ok(result.includes('"foo(bar)"'));
+});
+
+test('sanitizeFtsQuery: escapes leading dash', () => {
+  const result = sanitizeFtsQuery('-foo');
+  assert.ok(result.includes('"-foo"'));
+});
+
+test('sanitizeFtsQuery: escapes leading plus', () => {
+  const result = sanitizeFtsQuery('+foo');
+  assert.ok(result.includes('"+foo"'));
+});
+
+test('sanitizeFtsQuery: escapes column filters', () => {
+  const result = sanitizeFtsQuery('author:foo');
+  assert.ok(result.includes('"author:foo"'));
+});
+
+test('sanitizeFtsQuery: escapes Boolean keywords', () => {
+  const result = sanitizeFtsQuery('rust AND async');
+  assert.ok(result.includes('"rust"'));
+  assert.ok(result.includes('"AND"'));
+  assert.ok(result.includes('"async"'));
+});
+
+test('sanitizeFtsQuery: escapes prefix wildcards', () => {
+  const result = sanitizeFtsQuery('java*');
+  assert.ok(result.includes('"java*"'));
+});
+
+test('sanitizeFtsQuery: strips internal quotes to avoid double-escaping', () => {
+  const result = sanitizeFtsQuery('"foo"bar');
+  // Internal quotes stripped; term wrapped once
+  assert.ok(!result.includes('""'));
 });

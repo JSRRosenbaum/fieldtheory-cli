@@ -1,15 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   convertTweetToRecord,
   parseBookmarksResponse,
+  parseFolderTimelineResponse,
+  parseTweetResultByRestId,
   sanitizeBookmarkedAt,
   scoreRecord,
   mergeBookmarkRecord,
   mergeRecords,
+  applyFolderMirror,
+  clearFolderEverywhere,
   formatSyncResult,
+  syncGaps,
 } from '../src/graphql-bookmarks.js';
-import type { BookmarkRecord } from '../src/types.js';
+import { buildIndex, getBookmarkById } from '../src/bookmarks-db.js';
+import { resolveFolder, formatFolderMirrorStats } from '../src/cli.js';
+import type { BookmarkFolder, BookmarkRecord } from '../src/types.js';
+
+const FIXTURES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+function loadFixture(name: string): any {
+  return JSON.parse(readFileSync(path.join(FIXTURES_DIR, name), 'utf8'));
+}
 
 const NOW = '2026-03-28T00:00:00.000Z';
 
@@ -298,12 +315,314 @@ test('convertTweetToRecord: handles missing quoted tweet gracefully', () => {
   assert.equal(result.quotedTweet, undefined);
 });
 
-test('parseBookmarksResponse: extracts bookmarkedAt from sortIndex', () => {
+test('convertTweetToRecord: quoted tweet prefers note_tweet body over legacy full_text', () => {
+  const tr = makeTweetResult({
+    legacy: { quoted_status_id_str: '8888888' },
+    tweet: {
+      quoted_status_result: {
+        result: {
+          rest_id: '8888888',
+          note_tweet: {
+            note_tweet_results: {
+              result: {
+                text: 'Full long-form quoted body that would be truncated in legacy.full_text',
+              },
+            },
+          },
+          legacy: {
+            id_str: '8888888',
+            full_text: 'Full long-form quoted body that would be truncated in',
+            created_at: 'Mon Apr 13 10:00:00 +0000 2026',
+            entities: { urls: [] },
+          },
+          core: {
+            user_results: {
+              result: {
+                rest_id: '9999',
+                core: { screen_name: 'longform', name: 'Long Form' },
+                legacy: {},
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  const result = convertTweetToRecord(tr, NOW);
+  assert.ok(result);
+  assert.equal(
+    result.quotedTweet!.text,
+    'Full long-form quoted body that would be truncated in legacy.full_text',
+  );
+});
+
+test('parseBookmarksResponse: captures full note_tweet body from live bookmarks-feed fixture', () => {
+  const fixture = loadFixture('bookmark-feed-note-tweet.json');
+  const { records } = parseBookmarksResponse(fixture, NOW);
+  assert.equal(records.length, 1);
+  const record = records[0];
+  assert.equal(record.tweetId, '2039805659525644595');
+  assert.equal(record.authorHandle, 'karpathy');
+  // The whole point of the feature-flag fix: a long note_tweet must land in
+  // `text` as the full body, not the 275-char preview from legacy.full_text.
+  assert.equal(record.text.length, 3447);
+  assert.ok(record.text.startsWith('LLM Knowledge Bases'));
+  assert.ok(record.text.endsWith('hacky collection of scripts.'));
+});
+
+test('parseTweetResultByRestId: extracts note_tweet body from live TweetResultByRestId fixture', () => {
+  const fixture = loadFixture('tweet-result-by-rest-id-note-tweet.json');
+  const snapshot = parseTweetResultByRestId(fixture, '2039805659525644595');
+  assert.ok(snapshot);
+  assert.equal(snapshot.id, '2039805659525644595');
+  assert.equal(snapshot.authorHandle, 'karpathy');
+  assert.equal(snapshot.text.length, 3447);
+  assert.ok(snapshot.text.startsWith('LLM Knowledge Bases'));
+});
+
+test('parseTweetResultByRestId: returns null on tombstone / unavailable tweets', () => {
+  assert.equal(
+    parseTweetResultByRestId({ data: { tweetResult: { result: { __typename: 'TweetTombstone' } } } }, '123'),
+    null,
+  );
+});
+
+async function withIsolatedGapFillDataDir(
+  fn: () => Promise<void>,
+  fixtures: BookmarkRecord[],
+): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ft-gaps-test-'));
+  const jsonl = fixtures.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  await writeFile(path.join(dir, 'bookmarks.jsonl'), jsonl);
+  const savedDataDir = process.env.FT_DATA_DIR;
+  const savedChromeDir = process.env.FT_CHROME_USER_DATA_DIR;
+  process.env.FT_DATA_DIR = dir;
+  // Point Chrome extraction at an empty path so resolveGapFillCookies fails
+  // fast and the fetcher falls back cleanly when we aren't injecting one.
+  process.env.FT_CHROME_USER_DATA_DIR = path.join(dir, '__no_chrome__');
+  try {
+    await fn();
+  } finally {
+    if (savedDataDir !== undefined) process.env.FT_DATA_DIR = savedDataDir;
+    else delete process.env.FT_DATA_DIR;
+    if (savedChromeDir !== undefined) process.env.FT_CHROME_USER_DATA_DIR = savedChromeDir;
+    else delete process.env.FT_CHROME_USER_DATA_DIR;
+  }
+}
+
+test('syncGaps: expands truncated note_tweet and stamps textExpandedAt', async () => {
+  const fixture = loadFixture('tweet-result-by-rest-id-note-tweet.json');
+  const legacyPreview: string = fixture.data.tweetResult.result.legacy.full_text;
+  const fullBody: string = fixture.data.tweetResult.result.note_tweet.note_tweet_results.result.text;
+
+  const truncated: BookmarkRecord = {
+    id: '2039805659525644595',
+    tweetId: '2039805659525644595',
+    url: 'https://x.com/karpathy/status/2039805659525644595',
+    text: legacyPreview,
+    authorHandle: 'karpathy',
+    syncedAt: NOW,
+    postedAt: '2026-04-02T20:42:21.000Z',
+    language: 'en',
+    tags: [],
+    ingestedVia: 'graphql',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    await buildIndex();
+    let fetchCalls = 0;
+    const result = await syncGaps({
+      tweetFetcher: async (tweetId) => {
+        fetchCalls += 1;
+        assert.equal(tweetId, '2039805659525644595');
+        return { snapshot: parseTweetResultByRestId(fixture, tweetId), status: 'ok', source: 'graphql' };
+      },
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(result.textExpanded, 1);
+    assert.equal(result.failed, 0);
+
+    const refreshed = await getBookmarkById('2039805659525644595');
+    assert.ok(refreshed);
+    assert.equal(refreshed.text.length, fullBody.length);
+    assert.ok(refreshed.text.startsWith('LLM Knowledge Bases'));
+
+    // Marker should land in the JSONL so the next run skips this record.
+    const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+    const stored = JSON.parse(jsonl.trim().split('\n').pop()!);
+    assert.ok(stored.textExpandedAt, 'textExpandedAt should be set after expansion');
+    assert.equal(stored.text.length, fullBody.length);
+  }, [truncated]);
+});
+
+test('syncGaps: skips records that already have textExpandedAt set', async () => {
+  const alreadyChecked: BookmarkRecord = {
+    id: '111',
+    tweetId: '111',
+    url: 'https://x.com/user/status/111',
+    text: 'x'.repeat(280),
+    syncedAt: NOW,
+    tags: [],
+    ingestedVia: 'graphql',
+    textExpandedAt: '2026-04-14T00:00:00.000Z',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    let fetchCalls = 0;
+    const result = await syncGaps({
+      tweetFetcher: async () => {
+        fetchCalls += 1;
+        return { snapshot: null, status: 'ok' };
+      },
+    });
+    assert.equal(fetchCalls, 0, 'fetcher should not run when all records are already marked');
+    assert.equal(result.textExpanded, 0);
+    assert.equal(result.failed, 0);
+    assert.equal(result.total, 0, 'empty gap-fill should report total=0 so CLI prints "No gaps found"');
+  }, [alreadyChecked]);
+});
+
+test('syncGaps: syndication "ok" with truncated preview does NOT stamp textExpandedAt', async () => {
+  // Regression for the bug where a user with expired cookies (graphql falls
+  // through to syndication) would have every long note_tweet permanently
+  // marked as checked even though syndication can't see note_tweet bodies.
+  const truncated: BookmarkRecord = {
+    id: '444',
+    tweetId: '444',
+    url: 'https://x.com/user/status/444',
+    text: 'z'.repeat(280),
+    syncedAt: NOW,
+    tags: [],
+    ingestedVia: 'graphql',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    const result = await syncGaps({
+      tweetFetcher: async () => ({
+        snapshot: {
+          id: '444',
+          text: 'z'.repeat(280),
+          url: 'https://x.com/user/status/444',
+        },
+        status: 'ok',
+        source: 'syndication',
+      }),
+    });
+    assert.equal(result.textExpanded, 0);
+
+    const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+    const stored = JSON.parse(jsonl.trim().split('\n').pop()!);
+    assert.equal(
+      stored.textExpandedAt,
+      undefined,
+      'syndication cannot settle Gap 2 — record must remain unmarked so graphql can try next run',
+    );
+  }, [truncated]);
+});
+
+test('syncGaps: syndication snapshot with genuinely longer text still expands and stamps', async () => {
+  // Defensive corner: if syndication somehow returns a longer text than what
+  // we had cached (non-note_tweet edge case), that IS real new information —
+  // apply it and mark checked.
+  const stale: BookmarkRecord = {
+    id: '555',
+    tweetId: '555',
+    url: 'https://x.com/user/status/555',
+    text: 'short cached preview that is exactly 275 characters long '.repeat(5).slice(0, 275),
+    syncedAt: NOW,
+    tags: [],
+    ingestedVia: 'graphql',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    await buildIndex();
+    const longer = 'x'.repeat(400);
+    const result = await syncGaps({
+      tweetFetcher: async () => ({
+        snapshot: { id: '555', text: longer, url: 'https://x.com/user/status/555' },
+        status: 'ok',
+        source: 'syndication',
+      }),
+    });
+    assert.equal(result.textExpanded, 1);
+
+    const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+    const stored = JSON.parse(jsonl.trim().split('\n').pop()!);
+    assert.equal(stored.text.length, 400);
+    assert.ok(stored.textExpandedAt);
+  }, [stale]);
+});
+
+test('syncGaps: transient failure does NOT stamp textExpandedAt so next run retries', async () => {
+  const truncated: BookmarkRecord = {
+    id: '333',
+    tweetId: '333',
+    url: 'https://x.com/user/status/333',
+    text: 'y'.repeat(300),
+    syncedAt: NOW,
+    tags: [],
+    ingestedVia: 'graphql',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    const result = await syncGaps({
+      tweetFetcher: async () => ({ snapshot: null, status: 'rate_limited' }),
+    });
+    assert.equal(result.failed, 1);
+
+    const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+    const stored = JSON.parse(jsonl.trim().split('\n').pop()!);
+    assert.equal(
+      stored.textExpandedAt,
+      undefined,
+      'transient failures must not mark the record so the next run can retry',
+    );
+  }, [truncated]);
+});
+
+test('syncGaps: permanent quoted-tweet failure stamps quotedTweetFailedAt so reruns skip it', async () => {
+  const deadQuoted: BookmarkRecord = {
+    id: '222',
+    tweetId: '222',
+    url: 'https://x.com/user/status/222',
+    text: 'Check out this tweet',
+    syncedAt: NOW,
+    tags: [],
+    ingestedVia: 'graphql',
+    quotedStatusId: '999999999',
+  };
+
+  await withIsolatedGapFillDataDir(async () => {
+    let fetchCalls = 0;
+    const firstRun = await syncGaps({
+      tweetFetcher: async () => {
+        fetchCalls += 1;
+        return { snapshot: null, status: 'not_found' };
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(firstRun.failed, 1);
+
+    const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+    const stored = JSON.parse(jsonl.trim().split('\n').pop()!);
+    assert.ok(stored.quotedTweetFailedAt, 'quotedTweetFailedAt should be set after permanent failure');
+
+    // Second run should not touch the fetcher for this record.
+    const secondCalls = { n: 0 };
+    const secondRun = await syncGaps({
+      tweetFetcher: async () => {
+        secondCalls.n += 1;
+        return { snapshot: null, status: 'not_found' };
+      },
+    });
+    assert.equal(secondCalls.n, 0, 'second run must not retry permanent failures');
+    assert.equal(secondRun.total, 0);
+  }, [deadQuoted]);
+});
+
+test('parseBookmarksResponse: preserves sortIndex for bookmark ordering without fabricating bookmarkedAt', () => {
   const tr = makeTweetResult();
-  // Snowflake for a known date: encode March 11 2026 00:00:00 UTC (after tweet created_at of March 10 12:00)
-  // Twitter epoch: 1288834974657, target ms: 1773273600000
-  // offset = 1773273600000 - 1288834974657 = 484438625343
-  // snowflake = offset << 22 = 2031520476165046272
   const resp = {
     data: {
       bookmark_timeline_v2: {
@@ -324,11 +643,8 @@ test('parseBookmarksResponse: extracts bookmarkedAt from sortIndex', () => {
   };
   const { records } = parseBookmarksResponse(resp, NOW);
   assert.equal(records.length, 1);
-  assert.ok(records[0].bookmarkedAt);
-  // Should decode to March 11 2026
-  const parsed = new Date(records[0].bookmarkedAt!);
-  assert.ok(parsed.getFullYear() === 2026);
-  assert.ok(parsed.getMonth() === 2); // March = month 2
+  assert.equal(records[0].sortIndex, '2031520476165046272');
+  assert.equal(records[0].bookmarkedAt, null);
 });
 
 test('parseBookmarksResponse: handles missing sortIndex gracefully', () => {
@@ -339,7 +655,7 @@ test('parseBookmarksResponse: handles missing sortIndex gracefully', () => {
   assert.equal(records[0].bookmarkedAt, null); // no sortIndex = stays null
 });
 
-test('parseBookmarksResponse: clears sortIndex timestamps earlier than tweet creation', () => {
+test('parseBookmarksResponse: keeps sortIndex opaque even when it decodes to an impossible date', () => {
   const tr = makeTweetResult({
     legacy: {
       created_at: 'Fri Apr 03 12:00:00 +0000 2026',
@@ -368,6 +684,7 @@ test('parseBookmarksResponse: clears sortIndex timestamps earlier than tweet cre
   const { records } = parseBookmarksResponse(resp, NOW);
   assert.equal(records.length, 1);
   assert.equal(records[0].bookmarkedAt, null);
+  assert.equal(records[0].sortIndex, '1861891119789912064');
 });
 
 test('parseBookmarksResponse: parses entries and cursor', () => {
@@ -542,6 +859,7 @@ test('sanitizeBookmarkedAt: clears timestamps too far after syncedAt', () => {
 
 test('sanitizeBookmarkedAt: preserves valid timestamp within range', () => {
   const record = sanitizeBookmarkedAt(makeRecord({
+    ingestedVia: 'api',
     postedAt: 'Tue Mar 10 12:00:00 +0000 2026',
     syncedAt: '2026-03-28T00:00:00.000Z',
     bookmarkedAt: '2026-03-15T00:00:00.000Z',
@@ -556,6 +874,17 @@ test('sanitizeBookmarkedAt: returns record unchanged when bookmarkedAt is null',
 
   assert.equal(result.bookmarkedAt, null);
   assert.strictEqual(result, input); // same reference — no unnecessary copy
+});
+
+test('sanitizeBookmarkedAt: clears GraphQL bookmark dates even when they look plausible', () => {
+  const result = sanitizeBookmarkedAt(makeRecord({
+    ingestedVia: 'graphql',
+    postedAt: '2026-03-10T12:00:00.000Z',
+    syncedAt: '2026-03-28T00:00:00.000Z',
+    bookmarkedAt: '2026-03-15T00:00:00.000Z',
+  }));
+
+  assert.equal(result.bookmarkedAt, null);
 });
 
 test('formatSyncResult: formats all fields', () => {
@@ -577,4 +906,349 @@ test('formatSyncResult: formats all fields', () => {
   assert.ok(result.includes('300'));
   assert.ok(result.includes('end of bookmarks'));
   assert.ok(result.includes('/tmp/cache.jsonl'));
+});
+
+// ── Folder support ─────────────────────────────────────────────────────
+
+const CODING_FOLDER: BookmarkFolder = { id: 'f-coding', name: 'Coding' };
+const AI_FOLDER: BookmarkFolder = { id: 'f-ai', name: 'AI Research' };
+
+test('parseFolderTimelineResponse: parses bookmark_collection_timeline shape', () => {
+  const tr = makeTweetResult();
+  const resp = {
+    data: {
+      bookmark_collection_timeline: {
+        timeline: {
+          instructions: [
+            {
+              type: 'TimelineAddEntries',
+              entries: [
+                { entryId: 'tweet-0', content: { itemContent: { tweet_results: { result: tr } } } },
+                { entryId: 'cursor-bottom-xyz', content: { value: 'cursor-abc' } },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  };
+  const result = parseFolderTimelineResponse(resp, NOW);
+  assert.equal(result.records.length, 1);
+  assert.equal(result.records[0].id, '1234567890');
+  assert.equal(result.nextCursor, 'cursor-abc');
+});
+
+test('parseFolderTimelineResponse: falls back to bookmark_folder_timeline shape', () => {
+  const tr = makeTweetResult();
+  const resp = {
+    data: {
+      bookmark_folder_timeline: {
+        timeline: {
+          instructions: [
+            { type: 'TimelineAddEntries', entries: [
+              { entryId: 'tweet-0', content: { itemContent: { tweet_results: { result: tr } } } },
+            ] },
+          ],
+        },
+      },
+    },
+  };
+  const result = parseFolderTimelineResponse(resp, NOW);
+  assert.equal(result.records.length, 1);
+});
+
+test('parseFolderTimelineResponse: returns empty for missing data', () => {
+  const result = parseFolderTimelineResponse({}, NOW);
+  assert.equal(result.records.length, 0);
+  assert.equal(result.nextCursor, undefined);
+});
+
+test('applyFolderMirror: tags records in the walked set', () => {
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1' }),
+    makeRecord({ id: '2', tweetId: '2' }),
+  ];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const { merged, stats } = applyFolderMirror(existing, CODING_FOLDER, walked);
+
+  assert.equal(stats.tagged, 1);
+  assert.equal(stats.untagged, 0);
+  assert.equal(stats.added, 0);
+
+  const record1 = merged.find((r) => r.id === '1')!;
+  const record2 = merged.find((r) => r.id === '2')!;
+  assert.deepEqual(record1.folderIds, ['f-coding']);
+  assert.deepEqual(record1.folderNames, ['Coding']);
+  assert.deepEqual(record2.folderIds ?? [], []);
+});
+
+test('applyFolderMirror: removes folder tag from records NOT in walked set (mirror semantics)', () => {
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+    makeRecord({ id: '2', tweetId: '2', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+  ];
+  // User moved record 2 out of Coding on X; walk only returns record 1
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const { merged, stats } = applyFolderMirror(existing, CODING_FOLDER, walked);
+
+  assert.equal(stats.untagged, 1);
+  const record2 = merged.find((r) => r.id === '2')!;
+  assert.deepEqual(record2.folderIds, []);
+  assert.deepEqual(record2.folderNames, []);
+});
+
+test('applyFolderMirror: preserves OTHER folder tags when removing one', () => {
+  const existing = [
+    makeRecord({
+      id: '1',
+      tweetId: '1',
+      folderIds: ['f-coding', 'f-ai'],
+      folderNames: ['Coding', 'AI Research'],
+    }),
+  ];
+  // Record 1 is no longer in Coding, but should still be in AI Research
+  const walked: BookmarkRecord[] = [];
+
+  const { merged, stats } = applyFolderMirror(existing, CODING_FOLDER, walked);
+
+  assert.equal(stats.untagged, 1);
+  const record = merged[0];
+  assert.deepEqual(record.folderIds, ['f-ai']);
+  assert.deepEqual(record.folderNames, ['AI Research']);
+});
+
+test('applyFolderMirror: adds new records discovered during folder walk', () => {
+  const existing: BookmarkRecord[] = [];
+  const walked = [makeRecord({ id: 'new-1', tweetId: 'new-1' })];
+
+  const { merged, stats } = applyFolderMirror(existing, CODING_FOLDER, walked);
+
+  assert.equal(stats.added, 1);
+  assert.equal(merged.length, 1);
+  assert.deepEqual(merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(merged[0].folderNames, ['Coding']);
+});
+
+test('applyFolderMirror: re-tagging an already-tagged record is unchanged', () => {
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+  ];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const { merged, stats } = applyFolderMirror(existing, CODING_FOLDER, walked);
+
+  assert.equal(stats.unchanged, 1);
+  assert.equal(stats.added, 0);
+  assert.equal(stats.tagged, 0);
+  assert.equal(stats.untagged, 0);
+  assert.deepEqual(merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(merged[0].folderNames, ['Coding']);
+});
+
+test('applyFolderMirror: updates folder name on rename (same folder id)', () => {
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+  ];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+  const renamedFolder: BookmarkFolder = { id: 'f-coding', name: 'Software' };
+
+  const { merged } = applyFolderMirror(existing, renamedFolder, walked);
+
+  assert.deepEqual(merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(merged[0].folderNames, ['Software']);
+});
+
+test('applyFolderMirror: does not duplicate tags on repeated mirrors', () => {
+  const existing = [makeRecord({ id: '1', tweetId: '1' })];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const first = applyFolderMirror(existing, CODING_FOLDER, walked);
+  const second = applyFolderMirror(first.merged, CODING_FOLDER, walked);
+
+  assert.deepEqual(second.merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(second.merged[0].folderNames, ['Coding']);
+  assert.equal(second.merged[0].folderIds!.length, 1);
+});
+
+test('clearFolderEverywhere: removes folder tag from all records', () => {
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1', folderIds: ['f-coding', 'f-ai'], folderNames: ['Coding', 'AI Research'] }),
+    makeRecord({ id: '2', tweetId: '2', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+    makeRecord({ id: '3', tweetId: '3' }),
+  ];
+
+  const { merged, cleared } = clearFolderEverywhere(existing, 'f-coding');
+
+  assert.equal(cleared, 2);
+  const r1 = merged.find((r) => r.id === '1')!;
+  const r2 = merged.find((r) => r.id === '2')!;
+  const r3 = merged.find((r) => r.id === '3')!;
+  assert.deepEqual(r1.folderIds, ['f-ai']);
+  assert.deepEqual(r1.folderNames, ['AI Research']);
+  assert.deepEqual(r2.folderIds, []);
+  assert.deepEqual(r2.folderNames, []);
+  assert.equal(r3.folderIds, undefined);
+});
+
+test('applyFolderMirror: parallel arrays stay aligned after multiple untags', () => {
+  // Record has three folders. Two of them get emptied (walked sets return nothing).
+  // After both clears, folderIds and folderNames should still match positionally.
+  const F1: BookmarkFolder = { id: 'f1', name: 'F-One' };
+  const F2: BookmarkFolder = { id: 'f2', name: 'F-Two' };
+  const F3: BookmarkFolder = { id: 'f3', name: 'F-Three' };
+  const existing = [
+    makeRecord({
+      id: '1',
+      tweetId: '1',
+      folderIds: ['f1', 'f2', 'f3'],
+      folderNames: ['F-One', 'F-Two', 'F-Three'],
+    }),
+  ];
+
+  // Simulate clearing f1 (no records in walk)
+  const step1 = applyFolderMirror(existing, F1, []);
+  assert.equal(step1.stats.untagged, 1);
+  assert.equal(step1.merged[0].folderIds!.length, 2);
+  assert.equal(step1.merged[0].folderNames!.length, 2);
+  assert.deepEqual(step1.merged[0].folderIds, ['f2', 'f3']);
+  assert.deepEqual(step1.merged[0].folderNames, ['F-Two', 'F-Three']);
+
+  // Now clear f3 — f2 must remain and arrays still aligned
+  const step2 = applyFolderMirror(step1.merged, F3, []);
+  assert.deepEqual(step2.merged[0].folderIds, ['f2']);
+  assert.deepEqual(step2.merged[0].folderNames, ['F-Two']);
+
+  // Unused reference to avoid unused-var lint noise
+  void F2;
+});
+
+test('applyFolderMirror: tag-then-rename-then-walk keeps arrays aligned', () => {
+  const original: BookmarkFolder = { id: 'f1', name: 'Coding' };
+  const renamed: BookmarkFolder = { id: 'f1', name: 'Software' };
+  const existing = [makeRecord({ id: '1', tweetId: '1' })];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const first = applyFolderMirror(existing, original, walked);
+  assert.deepEqual(first.merged[0].folderIds, ['f1']);
+  assert.deepEqual(first.merged[0].folderNames, ['Coding']);
+
+  const second = applyFolderMirror(first.merged, renamed, walked);
+  assert.deepEqual(second.merged[0].folderIds, ['f1']);
+  assert.deepEqual(second.merged[0].folderNames, ['Software']);
+});
+
+test('main-sync merge preserves folder tags on existing records', () => {
+  // Main sync never carries folder data — records from main sync have
+  // no folderIds/folderNames. Spread merge should preserve them.
+  const existing = [
+    makeRecord({ id: '1', tweetId: '1', folderIds: ['f-coding'], folderNames: ['Coding'] }),
+  ];
+  const incoming = [makeRecord({ id: '1', tweetId: '1', text: 'Updated' })];
+
+  const { merged } = mergeRecords(existing, incoming);
+
+  assert.equal(merged[0].text, 'Updated');
+  assert.deepEqual(merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(merged[0].folderNames, ['Coding']);
+});
+
+// ── resolveFolder helper ───────────────────────────────────────────────
+
+const FOLDERS: BookmarkFolder[] = [
+  { id: 'f1', name: 'Coding' },
+  { id: 'f2', name: 'AI Research' },
+  { id: 'f3', name: 'AI Tools' },
+  { id: 'f4', name: 'Music' },
+];
+
+test('resolveFolder: exact case-insensitive match', () => {
+  assert.equal(resolveFolder(FOLDERS, 'coding').id, 'f1');
+  assert.equal(resolveFolder(FOLDERS, 'CODING').id, 'f1');
+  assert.equal(resolveFolder(FOLDERS, 'Music').id, 'f4');
+});
+
+test('resolveFolder: unambiguous prefix match', () => {
+  assert.equal(resolveFolder(FOLDERS, 'Cod').id, 'f1');
+  assert.equal(resolveFolder(FOLDERS, 'Mus').id, 'f4');
+});
+
+test('resolveFolder: ambiguous prefix throws with folder names listed', () => {
+  assert.throws(
+    () => resolveFolder(FOLDERS, 'AI'),
+    (err: Error) =>
+      err.message.includes('Multiple folders') &&
+      err.message.includes('AI Research') &&
+      err.message.includes('AI Tools'),
+  );
+});
+
+test('resolveFolder: no match throws with available folders listed', () => {
+  assert.throws(
+    () => resolveFolder(FOLDERS, 'Nonexistent'),
+    (err: Error) => err.message.includes('No folder matches') && err.message.includes('Coding'),
+  );
+});
+
+test('formatFolderMirrorStats: shows only non-zero fields', () => {
+  assert.equal(
+    formatFolderMirrorStats({ added: 3, tagged: 5, untagged: 0, unchanged: 10 }),
+    '3 new, 5 tagged, 10 unchanged',
+  );
+});
+
+test('formatFolderMirrorStats: returns "no changes" when all zero', () => {
+  assert.equal(
+    formatFolderMirrorStats({ added: 0, tagged: 0, untagged: 0, unchanged: 0 }),
+    'no changes',
+  );
+});
+
+// ── resolveFolder whitespace handling ──────────────────────────────────
+
+test('resolveFolder: trims whitespace on both sides', () => {
+  assert.equal(resolveFolder(FOLDERS, '  coding  ').id, 'f1');
+  assert.equal(resolveFolder(FOLDERS, '\tcoding\n').id, 'f1');
+});
+
+test('resolveFolder: trims whitespace on folder names too', () => {
+  const padded: BookmarkFolder[] = [{ id: 'fx', name: '  Spaced  ' }];
+  assert.equal(resolveFolder(padded, 'spaced').id, 'fx');
+});
+
+// ── withoutFolder dedup (M1) ───────────────────────────────────────────
+
+test('applyFolderMirror: removes all duplicate folder id occurrences on untag', () => {
+  // Simulate a corrupt record with duplicate folder ids. Should be fully cleared.
+  const existing = [
+    makeRecord({
+      id: '1',
+      tweetId: '1',
+      folderIds: ['f-coding', 'f-ai', 'f-coding'],
+      folderNames: ['Coding', 'AI', 'Coding'],
+    }),
+  ];
+  const walked: BookmarkRecord[] = []; // empty walk → should clear all Coding tags
+
+  const { merged } = applyFolderMirror(existing, CODING_FOLDER, walked);
+  assert.deepEqual(merged[0].folderIds, ['f-ai']);
+  assert.deepEqual(merged[0].folderNames, ['AI']);
+});
+
+test('applyFolderMirror: collapses duplicate folder id occurrences on re-tag', () => {
+  // Corrupt record with duplicates. Re-tagging should produce exactly one entry.
+  const existing = [
+    makeRecord({
+      id: '1',
+      tweetId: '1',
+      folderIds: ['f-coding', 'f-coding'],
+      folderNames: ['Coding', 'Coding'],
+    }),
+  ];
+  const walked = [makeRecord({ id: '1', tweetId: '1' })];
+
+  const { merged } = applyFolderMirror(existing, CODING_FOLDER, walked);
+  assert.deepEqual(merged[0].folderIds, ['f-coding']);
+  assert.deepEqual(merged[0].folderNames, ['Coding']);
 });
