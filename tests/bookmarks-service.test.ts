@@ -15,11 +15,11 @@ test('formatBookmarkStatus produces human-readable summary', () => {
     cachePath: '/tmp/x-bookmarks.jsonl',
   });
 
-  assert.match(text, /^Bookmarks/);
-  assert.match(text, /bookmarks: 99/);
-  assert.match(text, /last updated: 2026-03-28T17:23:00Z/);
-  assert.match(text, /sync mode: Incremental by default \(GraphQL \+ API available\)/);
-  assert.match(text, /cache: \/tmp\/x-bookmarks\.jsonl/);
+  assert.match(text, /^\nBookmarks/);
+  assert.match(text, /bookmarks:\s+99/);
+  assert.match(text, /last updated:\s+2026-03-28T17:23:00Z/);
+  assert.match(text, /sync mode:\s+Incremental by default \(GraphQL \+ API available\)/);
+  assert.match(text, /cache:\s+\/tmp\/x-bookmarks\.jsonl/);
   assert.doesNotMatch(text, /dataset/);
 });
 
@@ -32,7 +32,7 @@ test('formatBookmarkStatus shows never when no lastUpdated', () => {
     cachePath: '/tmp/x-bookmarks.jsonl',
   });
 
-  assert.match(text, /last updated: never/);
+  assert.match(text, /last updated:\s+never/);
 });
 
 test('formatBookmarkSummary produces concise operator-friendly output', () => {
